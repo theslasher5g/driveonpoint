@@ -144,12 +144,12 @@ gefälschten `X-Forwarded-For` ausnutzen, um Sperren zu umgehen.
 
 ### Serverpflege: automatische Updates und Aufräumlauf
 
-Drei wiederkehrende Aufgaben, alle unter `deploy/`. Einmalig einrichten,
+Die wiederkehrenden Aufgaben, alle unter `deploy/`. Einmalig einrichten,
 laufen danach von selbst:
 
 ```bash
 sudo deploy/server-updates.sh   # Sicherheitsupdates des Betriebssystems
-sudo deploy/install-cron.sh     # Aufräumlauf + Docker-Image-Updates als Cron
+sudo deploy/install-cron.sh     # Sicherung, Aufräumlauf, Updates, Überwachung als Cron
 ```
 
 **`server-updates.sh`** richtet `unattended-upgrades` ein (Debian/Ubuntu):
@@ -160,12 +160,13 @@ unless-stopped` gesetzt hat. Nur die Sicherheits-Paketquelle ist aktiviert,
 keine sonstigen Aktualisierungen. Protokoll unter
 `/var/log/unattended-upgrades/`.
 
-**`install-cron.sh`** trägt vier Zeilen in die crontab von root ein:
+**`install-cron.sh`** trägt sechs Zeilen in die crontab von root ein:
 
 | Wann | Skript | Macht |
 |---|---|---|
-| stündlich, :07 | `deploy/stuendlich.sh` | Verschickt die Erinnerungen vor dem Termin, löscht Online-Buchungen, die nie bestätigt wurden, und Wartelisten vergangener Kurse; meldet Angebote, die nicht buchbar sind |
+| stündlich, :07 | `deploy/stuendlich.sh` | Verschickt die Erinnerungen vor dem Termin und vor jedem weiteren Kurstag, löscht Online-Buchungen, die nie bestätigt wurden, und Wartelisten vergangener Kurse; meldet Angebote, die nicht buchbar sind |
 | täglich 03:17 | `deploy/aufraeumen.sh` | Löscht Kundendaten nach Ablauf der Frist, entfernt abgelaufene Sitzungen und alte Zähler ([Aufbewahrung](#rechtliches)) |
+| täglich 03:27 | `deploy/backup.sh` | Sichert die Datenbank und prüft die Datei ([Sicherung](#sicherung)) |
 | wöchentlich, So 04:30 | `deploy/docker-updates.sh` | Holt Sicherheitskorrekturen der Docker-Basisabbilder (siehe unten) |
 | täglich 03:47 | `deploy/build-cache-leeren.sh` | Begrenzt den Docker-Build-Cache auf 2 GB (`KEEP_STORAGE`, die jüngsten Einträge bleiben); läuft gerade ein Build, wird übersprungen |
 | alle 3 Minuten | `deploy/ressourcen.sh` | Überwacht Arbeitsspeicher, Prozessor, Festplatte und Container und mailt bei Problemen ([Serverüberwachung](#serverüberwachung)) |
@@ -186,8 +187,16 @@ Funktionen bleibt bewusst eine manuelle Entscheidung, siehe [Wer was
 ändert](#wer-was-ändert). Nutzt du den mitgelieferten Mail-Container
 (`--profile mail`), wird er automatisch erkannt und mit aktualisiert.
 
-Wer `install-cron.sh` schon vor dem stündlichen Lauf ausgeführt hat, führt es
-nach dem Update einfach noch einmal aus — es ersetzt die alten Zeilen.
+Damit dabei wirklich kein neuer Programmcode mitkommt, vergleicht das Skript
+eine Prüfsumme des Ordners mit der des laufenden Containers. Stimmen sie nicht
+überein (nach `git pull` nicht neu gebaut, oder geänderte Dateien im Ordner),
+wird der Lauf übersprungen und per Mail gemeldet. Einmal
+`docker compose up -d --build` bringt beides wieder zusammen. Vor dem Update
+wird die Datenbank gesichert; antwortet die Anwendung danach nicht, kommen die
+bisherigen Abbilder zurück, ebenfalls mit Mail.
+
+Nach einem Update der Website, das an `deploy/` etwas geändert hat, führst du
+`sudo deploy/install-cron.sh` noch einmal aus. Es ersetzt die alten Zeilen.
 
 Von Hand ausführen und sofort das Ergebnis sehen:
 
@@ -226,6 +235,7 @@ Gemeldet wird, wenn
 | Systemlast | 2 Läufe in Folge mehr als 4 pro Prozessorkern — typisch bei Speichermangel, wenn der Server ständig auslagert und „steht“, obwohl noch alles läuft |
 | Neustart des ganzen Servers | einmalig, mit Hinweis auf Speichermangel im Kernel-Protokoll davor |
 | Speichermangel im Kernel | einmalig, mit dem betroffenen Prozess („Killed process …“) |
+| Datenbank-Sicherung | die jüngste ist älter als 26 Stunden |
 
 Pro Problem kommt eine Mail beim Auftreten, eine Erinnerung alle 6 Stunden,
 solange es besteht, und eine Entwarnung am Ende. Jede Mail enthält die
@@ -249,6 +259,14 @@ Protokoll: `/var/log/driveonpoint-ressourcen.log`.
   nächsten Sonntag. Das hätte den Vorfall vom 15.11. abgekürzt.
 - Nie automatisch: den ganzen Server neu starten, die Datenbank neu starten
   oder andere Prozesse beenden.
+
+Vor geplanten Arbeiten die Meldungen und Neustarts aussetzen (gilt höchstens
+24 Stunden):
+
+```bash
+sudo touch /var/lib/driveonpoint-monitor/wartung
+sudo rm /var/lib/driveonpoint-monitor/wartung      # wenn fertig
+```
 
 Grenzen: Fällt der ganze Server aus, kann er nichts mehr mailen — dafür
 den externen Monitor aus „Wenn etwas stillsteht“ nutzen. Läuft der Mailserver
@@ -507,12 +525,18 @@ wird ausserhalb der Website.
 
 **Bei Kursen** gilt die Zeit des eingetragenen Kurstermins, nicht die
 hinterlegte Dauer des Angebots: der Nothilfekurs kann ein ganzer Tag sein
-oder zwei halbe. Ein Kurstermin kann einen **2. Kurstag** haben (VKU an zwei
-Abenden, Nothilfekurs Freitagabend und Samstag), 1 bis 14 Tage nach dem
-ersten, mit eigener Zeit. Gebucht wird der Kurs als Ganzes; beide Tage
-stehen in Buchung, Mails, Kalenderdatei und Team-Kalender, und beide müssen
-frei sein. Die hinterlegte Dauer dient bei Kursen nur als Vorschlag im
-Formular.
+oder zwei halbe. Ein Kurstermin kann **bis zu sechs Kurstage** haben, jeder
+mit eigenem Datum und eigener Zeit, der letzte höchstens 35 Tage nach dem
+ersten. Gebucht wird der Kurs als Ganzes; alle Tage stehen in Buchung, Mails,
+Kalenderdatei und Team-Kalender, und alle müssen frei sein. Vor jedem weiteren
+Kurstag geht eine Erinnerung raus.
+
+**VKU ab 2027:** Die Verordnung verlangt vier Blöcke zu zwei Stunden an vier
+verschiedenen Tagen und höchstens zwölf Personen. Das Formular lässt für
+Kurse ab 1. Januar 2027 nichts anderes zu, und früher eingetragene VKU-Termine
+in der alten Form werden online nicht mehr angeboten (die Seite
+„Verfügbarkeit“ markiert sie). Bestehende Anmeldungen bleiben. Die Regel steht
+in `src/lib/course-parts.ts` (`courseFormat`).
 
 **Verfügbarkeit** wird je Angebot eingetragen, nicht nur je Person, weil
 sich die Zeiten stark unterscheiden: der VKU findet praktisch immer abends
@@ -597,7 +621,9 @@ Aufbewahrungspflicht und gehören nicht in diese Anwendung.
 | Sitzungsdiebstahl | Cookie `HttpOnly`, `Secure`, `SameSite=Lax`; in der Datenbank liegt nur der Hash |
 | CSRF | Next prüft bei jeder Server Action die Herkunft der Anfrage |
 | Passwortdiebstahl | argon2id nach OWASP-Empfehlung; Passwörter sind nirgends lesbar |
-| Überlastung durch Seitenaufrufe | Höchstens 600 Anfragen pro Minute und Anschluss (src/middleware.ts), darüber Antwort 429. Das ist grosszügig gewählt: der Browser lädt Menü-Links vor, eine Seitennavigation im Team-Bereich löst gut ein Dutzend Anfragen aus. Gezählt wird pro IPv4-Adresse bzw. pro IPv6-/64-Netz, ohne Ausnahmen; Docker-Lebenszeichen und Cron kommen ohne Proxy und bleiben weit darunter. Nur im Produktionsbetrieb aktiv, zählt pro Serverprozess im Speicher |
+| Überlastung durch Seitenaufrufe | Höchstens 600 Anfragen pro Minute und Anschluss (src/middleware.ts), darüber Antwort 429. Das ist grosszügig gewählt: der Browser lädt Menü-Links vor, eine Seitennavigation im Team-Bereich löst gut ein Dutzend Anfragen aus. Startseite und Buchung rechnen freie Termine aus und haben zusätzlich eine eigene Grenze von 180 pro Minute. Gezählt wird pro IPv4-Adresse bzw. pro IPv6-/64-Netz; ausgenommen sind nur Lebenszeichen, Cron und die internen Bildabrufe des Servers selbst. Nur im Produktionsbetrieb aktiv, zählt pro Serverprozess im Speicher |
+| Übernommener Container | Dateisystem der Anwendung schreibgeschützt, keine Sonderrechte, getrennte Netze: der öffentliche Proxy erreicht weder Datenbank noch Mailversand, die Datenbank hat keinen Weg ins Internet (`docker-compose.yml`) |
+| Speicher füllen mit grossen oder nie beendeten Anfragen | Caddy nimmt höchstens 64 KB an, mit Zeitlimit (`Caddyfile`) |
 | Rechteausweitung | Jede Seite und jede Aktion prüft die Berechtigung serverseitig, nicht nur die Navigation |
 | Bekannte Sicherheitslücken im Unterbau | Automatische Sicherheitsupdates für Betriebssystem und Docker-Basisabbilder, siehe [Serverpflege](#serverpflege-automatische-updates-und-aufräumlauf) |
 
@@ -639,10 +665,44 @@ npm run dev
 
 ### Sicherung
 
+`deploy/backup.sh` läuft täglich um 03:27 (eingetragen von
+`install-cron.sh`) und vor jedem wöchentlichen Update. Die Dateien liegen
+unter `/var/backups/driveonpoint`, nur für root lesbar, und werden nach
+30 Tagen gelöscht: sie enthalten auch Kundendaten, die inzwischen gelöscht
+sind. Jede Datei wird nach dem Schreiben einmal ganz gelesen; schlägt etwas
+fehl, kommt eine Mail an `ALERT_EMAIL`.
+
 ```bash
-docker compose exec -T db pg_dump -U driveonpoint driveonpoint | gzip > sicherung-$(date +%F).sql.gz
+sudo deploy/backup.sh && sudo ls -lh /var/backups/driveonpoint
 ```
 
-Täglich laufen lassen und die Kopien ausserhalb des Servers ablegen. Eine
-Sicherung, die nie zurückgespielt wurde, ist keine Sicherung — einmal im Jahr
+**Kopie ausser Haus.** Fällt der Server ganz aus, ist die Sicherung darauf
+auch weg. Mit `rclone` und `gpg` geht jede Sicherung verschlüsselt in eine
+Ablage deiner Wahl. Das Passwort zusätzlich woanders aufbewahren, ohne es ist
+die Kopie wertlos:
+
+```bash
+sudo apt-get install -y rclone gpg && sudo rclone config
+openssl rand -base64 32 | sudo tee /root/sicherung-passwort && sudo chmod 600 /root/sicherung-passwort
+# in .env
+SICHERUNG_RCLONE_ZIEL=ablage:driveonpoint
+SICHERUNG_PASSWORTDATEI=/root/sicherung-passwort
+```
+
+**Zurückspielen.** Ersetzt alle Daten durch den Stand der Datei:
+
+```bash
+sudo touch /var/lib/driveonpoint-monitor/wartung
+docker compose stop app
+# nur bei einer Kopie von ausser Haus zuerst entschlüsseln:
+#   sudo gpg --batch --pinentry-mode loopback --passphrase-file /root/sicherung-passwort -o DATEI.dump -d DATEI.dump.gpg
+sudo cat /var/backups/driveonpoint/DATEI.dump \
+  | docker compose exec -T db pg_restore -U driveonpoint -d driveonpoint --clean --if-exists --single-transaction
+docker compose start app
+sudo rm /var/lib/driveonpoint-monitor/wartung
+```
+
+Danach steht auch wieder in der Datenbank, was seit der Sicherung gelöscht
+wurde; der nächste Aufräumlauf entfernt, was über der Frist liegt. Eine
+Sicherung, die nie zurückgespielt wurde, ist keine Sicherung: einmal im Jahr
 auf einem Testsystem ausprobieren.

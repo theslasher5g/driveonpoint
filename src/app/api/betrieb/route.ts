@@ -1,3 +1,4 @@
+import { databaseStatus } from "@/lib/db/readiness";
 import { currentProblems } from "@/lib/monitoring";
 
 export const dynamic = "force-dynamic";
@@ -8,18 +9,17 @@ export const dynamic = "force-dynamic";
  * das nur die Datenbank prüft und Docker als Lebenszeichen dient — ein
  * hängender Cron soll den Container nicht als krank markieren.
  *
- * Nennt nur, welcher Teil klemmt, keine Fehlertexte: die Adresse ist
- * öffentlich. Einzelheiten stehen in der Team-Übersicht.
+ * Sagt nur, dass etwas klemmt, nicht was: die Adresse ist öffentlich, und
+ * wer angreift, soll nicht mitlesen können, wann etwa der Mailversand steht.
+ * Einzelheiten stehen in der Team-Übersicht.
  */
 export async function GET() {
   try {
-    const problems = await currentProblems();
-    if (problems.length === 0) return Response.json({ status: "ok" });
-    return Response.json(
-      { status: "gestört", teile: problems.map((problem) => problem.key) },
-      { status: 503 },
-    );
+    if ((await databaseStatus()) === "ok" && (await currentProblems()).length === 0) {
+      return Response.json({ status: "ok" });
+    }
   } catch {
-    return Response.json({ status: "gestört", teile: ["datenbank"] }, { status: 503 });
+    // Fällt unten durch: nicht prüfbar ist auch gestört.
   }
+  return Response.json({ status: "gestört" }, { status: 503 });
 }

@@ -8,6 +8,8 @@ set -uo pipefail
 #   deploy/ressourcen.sh            — Prüflauf (vom Cron alle 3 Minuten)
 #   deploy/ressourcen.sh status     — Werte anzeigen, nichts senden, nichts speichern
 #   deploy/ressourcen.sh test       — Testmail mit den aktuellen Werten senden
+#   deploy/ressourcen.sh melden "Titel" < Text
+#                                   — Meldung eines anderen Skripts verschicken
 #
 # Läuft bewusst ausserhalb der Anwendung, direkt auf dem Server: Eine
 # abgestürzte oder festgefahrene Anwendung kann sich nicht selbst melden.
@@ -20,18 +22,25 @@ set -uo pipefail
 # Selbstheilung (abschaltbar mit SELBSTHEILUNG=aus in .env), jede Aktion mit Mail:
 #  1. Antwortet die Anwendung 3 Läufe in Folge nicht (~9 Min), startet das Skript
 #     den Container "app" neu — höchstens einmal pro Stunde und 3-mal pro Tag.
-#     Meldet die App "Datenbank nicht erreichbar" (503), wird nichts neu gestartet:
-#     ein Neustart der App hilft dann nicht.
+#     Meldet die App ein Problem mit der Datenbank (503), wird nichts neu
+#     gestartet: ein Neustart der App hilft dann nicht. Ebenso wenig, wenn der
+#     Container angehalten wurde (docker compose stop) — das war Absicht, denn
+#     nach einem Absturz startet Docker ihn von selbst.
 #  2. Läuft das wöchentliche Update (docker-updates.sh), während der Server fast
 #     keinen Speicher mehr frei hat und überlastet ist (2 Läufe in Folge), wird
 #     der Build abgebrochen. Die Website bleibt auf der bisherigen Version.
 # Ganze Server werden nie neu gestartet und keine anderen Prozesse beendet.
 #
+# Vor geplanten Arbeiten: sudo touch /var/lib/driveonpoint-monitor/wartung
+# Solange die Datei liegt (höchstens 24 Stunden), gibt es weder Neustarts noch
+# Meldungen zu Containern und Erreichbarkeit. Danach die Datei wieder löschen.
+#
 # Pro Problem gibt es eine Mail beim Auftreten, eine Erinnerung alle
 # REPEAT_HOURS Stunden, solange es besteht, und eine Entwarnung am Ende.
 
-cd "$(dirname "$0")/.."
-DIR="$(pwd)"
+cd "$(dirname "$0")/.." || exit 1
+# shellcheck source=deploy/gemeinsam.sh
+. deploy/gemeinsam.sh
 
 # Zustandsdateien, Protokoll und die Mail-Zwischendatei nur für root lesbar.
 umask 077
@@ -55,22 +64,17 @@ HEAL_APP_RUNS="${HEAL_APP_RUNS:-3}"                    # Läufe ohne Antwort bis
 HEAL_APP_PER_DAY="${HEAL_APP_PER_DAY:-3}"              # höchstens so viele Neustarts pro 24 h
 HEAL_COOLDOWN_MIN="${HEAL_COOLDOWN_MIN:-60}"           # Mindestabstand zwischen zwei Neustarts
 HEAL_BUILD_RAM_PCT="${HEAL_BUILD_RAM_PCT:-5}"          # Build abbrechen, wenn weniger RAM frei …
-STATE_DIR="${MONITOR_STATE_DIR:-/var/lib/driveonpoint-monitor}"
+BACKUP_MAX_HOURS="${BACKUP_MAX_HOURS:-26}"             # so alt darf die jüngste Sicherung sein
 LOG="${MONITOR_LOG:-/var/log/driveonpoint-ressourcen.log}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:3000/api/health}"
 
 MODE="${1:-pruefen}"
 case "$MODE" in
-  pruefen|status|test) ;;
-  *) echo "Aufruf: $0 [status|test]" >&2; exit 2 ;;
+  pruefen|status|test|melden) ;;
+  *) echo "Aufruf: $0 [status|test|melden \"Titel\"]" >&2; exit 2 ;;
 esac
 
 # --- .env lesen (nur die nötigen Schlüssel, ohne die Datei zu laden) --------
-envget() {
-  # Bei doppelten Zeilen gilt die letzte — wie bei docker compose.
-  grep -E "^$1=" .env 2>/dev/null | tail -n1 | cut -d= -f2- \
-    | sed -E 's/^["'\'']//; s/["'\'']$//'
-}
 ALERT_EMAIL="$(envget ALERT_EMAIL)"
 MAIL_FROM="$(envget MAIL_FROM)"; MAIL_FROM="${MAIL_FROM:-DriveOnPoint <inbox@driveonpoint.ch>}"
 SMTP_HOST="$(envget SMTP_HOST)"; SMTP_HOST="${SMTP_HOST:-mail}"
@@ -108,7 +112,7 @@ send_mail() {
     # Adresse im internen Docker-Netz ist von hier aus erreichbar.
     local cid
     cid="$(dk compose ps -q mail 2>/dev/null | head -n1)"
-    [ -n "$cid" ] && target="$(dk inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid" 2>/dev/null)"
+    [ -n "$cid" ] && target="$(dk inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$cid" 2>/dev/null | awk '{print $1}')"
     [ -z "${cid:-}" ] && target=""
   fi
   case "$SMTP_HOST" in
@@ -134,6 +138,34 @@ send_mail() {
   fi
   rm -f "$msg"
   return $ok
+}
+
+# --- Einmalige Meldungen, die noch nicht verschickt werden konnten ----------
+# Ein laufendes Problem wird beim nächsten Lauf wieder erkannt, ein Ereignis
+# (Neustart, gescheiterte Sicherung) nicht: ging seine Mail nicht raus, wäre es
+# verloren. Je Zeile Titel und Text, beide base64.
+QUEUE="$STATE_DIR/ereignisse-offen"
+MAX_QUEUED=50
+
+b64() { printf '%s' "$1" | base64 -w0; }
+
+queue_event() { printf '%s %s\n' "$(b64 "$1")" "$(b64 "$2")" >> "$3"; }
+
+# Übernimmt die offenen Meldungen in EVENTS. Erst umbenennen, dann lesen: ein
+# anderes Skript darf währenddessen neue anhängen.
+load_events() {
+  local t e
+  [ -s "$QUEUE" ] && mv "$QUEUE" "$QUEUE.neu" && cat "$QUEUE.neu" >> "$QUEUE.aktiv" && rm -f "$QUEUE.neu"
+  [ -s "$QUEUE.aktiv" ] || return 0
+  while read -r t e; do
+    EVTITLE+=("$(printf '%s' "$t" | base64 -d)"); EVENTS+=("$(printf '%s' "$e" | base64 -d)")
+  done < <(tail -n "$MAX_QUEUED" "$QUEUE.aktiv")
+}
+
+save_events() {
+  local i
+  rm -f "$QUEUE.aktiv"
+  for i in "${!EVENTS[@]}"; do queue_event "${EVTITLE[$i]}" "${EVENTS[$i]}" "$QUEUE.aktiv"; done
 }
 
 # --- Messwerte --------------------------------------------------------------
@@ -202,7 +234,7 @@ check_cpu() {
 
 check_disk() {
   DISK_LINES=""
-  local seen="" line mount pct use ipct
+  local seen="" mount pct use ipct
   # Jedes echte Dateisystem einmal; Docker-Overlays und Pseudo-Dateisysteme überspringen.
   while read -r dev _ _ _ pct mount; do
     case "$dev" in /dev/loop*) continue ;; /dev/*) ;; *) continue ;; esac
@@ -227,24 +259,27 @@ check_docker() {
   command -v docker >/dev/null || return 0
   local svc cid info status restarts oom started key last
   for svc in app db proxy; do
-    cid="$(dk compose ps -q "$svc" 2>/dev/null | head -n1)"
+    # Mit -a: angehaltene Container sollen als solche erkannt werden.
+    cid="$(dk compose ps -aq "$svc" 2>/dev/null | head -n1)"
     if [ -z "$cid" ]; then
-      TITLE[container:$svc]="Container $svc läuft nicht"; PROBLEM[container:$svc]="Der Container \"$svc\" existiert nicht oder ist gestoppt (docker compose ps)."
+      TITLE[container:$svc]="Container $svc läuft nicht"; PROBLEM[container:$svc]="Der Container \"$svc\" existiert nicht (docker compose ps -a)."
       NEEDRUNS[container:$svc]=2
       continue
     fi
     info="$(dk inspect -f '{{.State.Status}} {{.RestartCount}} {{.State.OOMKilled}} {{.State.StartedAt}}' "$cid" 2>/dev/null)" || continue
     read -r status restarts oom started <<< "$info"
+    [ "$svc" = "app" ] && APP_STATUS="$status"
     DOCKER_LINE+="Container $svc: $status, Neustarts $restarts"$'\n'
     if [ "$status" != "running" ]; then
       TITLE[container:$svc]="Container $svc läuft nicht"; PROBLEM[container:$svc]="Der Container \"$svc\" läuft nicht (Status: $status)."
+      [ "$status" = "exited" ] && PROBLEM[container:$svc]="Der Container \"$svc\" wurde angehalten und startet nicht von selbst. Wieder starten: docker compose up -d"
       NEEDRUNS[container:$svc]=2
     fi
     # Neustart seit dem letzten Lauf? Dann einmalig melden, mit Hinweis auf Speichermangel.
     key="$restarts $started"
     last="$(cat "$STATE_DIR/start-$svc" 2>/dev/null || true)"
     if [ "$MODE" = "pruefen" ]; then
-      if [ -n "$last" ] && [ "$last" != "$key" ]; then
+      if [ -n "$last" ] && [ "$last" != "$key" ] && ! wartung_aktiv; then
         EVTITLE+=("Container $svc neu gestartet"); EVENTS+=("Der Container \"$svc\" wurde neu gestartet ($(date -d "$started" '+%d.%m.%Y %H:%M' 2>/dev/null || echo "$started")).$([ "$oom" = "true" ] && echo " Der Docker-Daemon meldet: wegen Speichermangel beendet (OOM).")")
       fi
       printf '%s\n' "$key" > "$STATE_DIR/start-$svc"
@@ -253,19 +288,54 @@ check_docker() {
 }
 
 check_health() {
-  local out t
-  if out="$(curl -fsS --max-time 10 -o /dev/null -w '%{time_total} %{http_code}' "$HEALTH_URL" 2>/dev/null)"; then
-    t="${out%% *}"; HEALTH_CODE="${out##* }"
-    HEALTH_LINE="Anwendung: antwortet (${t} s)"; HEALTH_T="${t}s"
-    if awk -v t="$t" -v m="$HEALTH_MAX_SECONDS" 'BEGIN {exit !(t > m)}'; then
-      TITLE[healthslow]="Anwendung antwortet langsam"; PROBLEM[healthslow]="Die Anwendung antwortet sehr langsam (${t} Sekunden statt unter einer)."
-      NEEDRUNS[healthslow]=2
+  local out body t detail
+  # Die App antwortet auch bei hängender Datenbank nach 3 Sekunden (mit 503);
+  # läuft das Zeitlimit hier ab, hängt wirklich sie selbst.
+  out="$(curl -s --max-time 10 -w '\n%{time_total} %{http_code}' "$HEALTH_URL" 2>/dev/null)"
+  body="$(printf '%s' "${out%$'\n'*}" | head -c 200)"; out="${out##*$'\n'}"
+  t="${out%% *}"; HEALTH_CODE="${out##* }"; [ -n "$HEALTH_CODE" ] || HEALTH_CODE="000"
+  case "$HEALTH_CODE" in
+    2??|3??)
+      HEALTH_LINE="Anwendung: antwortet (${t} s)"; HEALTH_T="${t}s"
+      if awk -v t="$t" -v m="$HEALTH_MAX_SECONDS" 'BEGIN {exit !(t > m)}'; then
+        TITLE[healthslow]="Anwendung antwortet langsam"; PROBLEM[healthslow]="Die Anwendung antwortet sehr langsam (${t} Sekunden statt unter einer)."
+        NEEDRUNS[healthslow]=2
+      fi
+      return ;;
+    503)
+      if [[ "$body" == *"nicht bereit"* ]]; then
+        HEALTH_503="Die Datenbank läuft, ist aber nicht auf dem Stand der Anwendung: eine Migration ist gescheitert. Seiten können Fehler zeigen. Grund nachlesen: docker compose logs app | grep -A20 'NICHT BEREIT'"
+      else
+        HEALTH_503="Sie erreicht die Datenbank nicht. Bitte prüfen: docker compose ps db / docker compose logs db"
+      fi
+      detail="Die Anwendung läuft, meldet aber ein Problem mit der Datenbank (Status 503). $HEALTH_503"
+      TITLE[health]="Anwendung meldet Datenbankfehler" ;;
+    *)
+      detail="Die Anwendung antwortet nicht auf $HEALTH_URL (Status $HEALTH_CODE) — die Website ist vermutlich nicht erreichbar."
+      TITLE[health]="Anwendung antwortet nicht" ;;
+  esac
+  HEALTH_LINE="Anwendung: gestört ($HEALTH_URL, Status $HEALTH_CODE)"; HEALTH_T="keine"
+  PROBLEM[health]="$detail"
+  NEEDRUNS[health]="$HEALTH_RUNS"
+}
+
+# Läuft die nächtliche Sicherung überhaupt? Scheitert sie, meldet sich
+# backup.sh selbst; hier fällt auf, wenn sie gar nicht erst startet.
+check_backup() {
+  if ! crontab -l 2>/dev/null | grep 'deploy/backup\.sh' >/dev/null; then
+    if [ "$MODE" = "pruefen" ] && [ ! -f "$STATE_DIR/hinweis-sicherung" ]; then
+      touch "$STATE_DIR/hinweis-sicherung"
+      EVTITLE+=("Keine Sicherung eingerichtet")
+      EVENTS+=("Die Datenbank wird nicht automatisch gesichert. Einmalig einrichten: sudo deploy/install-cron.sh (siehe README, Abschnitt Sicherung). Dieser Hinweis kommt nur einmal.")
     fi
-  else
-    HEALTH_CODE="${out##* }"; [ -n "$HEALTH_CODE" ] || HEALTH_CODE="000"
-    HEALTH_LINE="Anwendung: antwortet NICHT ($HEALTH_URL, Status $HEALTH_CODE)"; HEALTH_T="keine"
-    TITLE[health]="Anwendung antwortet nicht"; PROBLEM[health]="Die Anwendung antwortet nicht auf $HEALTH_URL (Status $HEALTH_CODE) — die Website ist vermutlich nicht erreichbar."
-    NEEDRUNS[health]="$HEALTH_RUNS"
+    return 0
+  fi
+  local dir; dir="$(sicherung_verzeichnis)"
+  if [ -z "$(find "$dir" -maxdepth 1 -name 'driveonpoint-*.dump' -mmin "-$(( BACKUP_MAX_HOURS * 60 ))" 2>/dev/null | head -n1)" ]; then
+    TITLE[sicherung]="Keine aktuelle Sicherung"
+    PROBLEM[sicherung]="In $dir liegt keine Datenbank-Sicherung aus den letzten $BACKUP_MAX_HOURS Stunden. Von Hand auslösen: sudo deploy/backup.sh (Protokoll: /var/log/driveonpoint-backup.log)"
+    # Gut ein Tag Geduld: direkt nach dem Einrichten gibt es noch keine.
+    NEEDRUNS[sicherung]=540
   fi
 }
 
@@ -301,7 +371,7 @@ check_boot() {
 # Was gerade an Wartung läuft — erklärt oft, warum der Speicher knapp ist.
 maintenance_line() {
   local found="" pat
-  for pat in "docker-updates.sh" "compose.* build" "buildkitd" "unattended-upgrade" "apt-get" "dpkg"; do
+  for pat in "deploy/backup.sh" "docker-updates.sh" "compose.* build" "buildkitd" "unattended-upgrade" "apt-get" "dpkg"; do
     pgrep -f "$pat" >/dev/null 2>&1 && found+="${found:+, }$pat"
   done
   [ -n "$found" ] && echo "Läuft gerade: $found"
@@ -345,6 +415,7 @@ label() {
     health) echo "Erreichbarkeit der Anwendung" ;;
     healthslow) echo "Antwortzeit der Anwendung" ;;
     load) echo "Systemlast" ;;
+    sicherung) echo "Datenbank-Sicherung" ;;
     *) echo "$1" ;;
   esac
 }
@@ -374,7 +445,11 @@ heal() {
     rm -f "$bf"
   fi
 
-  # 1) Hängende App neu starten
+  # 1) Hängende App neu starten. Einen angehaltenen Container nicht: das hat
+  # jemand von Hand getan. Ausser der letzte Neustart von hier blieb auf halbem
+  # Weg stecken — dann haben wir ihn selbst angehalten.
+  [ "$APP_STATUS" = "running" ] || [ -f "$STATE_DIR/heal-halb" ] || return 0
+  [ "$HEALTH_CODE" = "429" ] && return 0
   if [ -n "${PROBLEM[health]+x}" ] && [ -f "$STATE_DIR/p-health" ] && [ "$updating" -eq 0 ]; then
     local runs
     read -r runs _ < "$STATE_DIR/p-health"
@@ -384,7 +459,7 @@ heal() {
         [ ! -f "$STATE_DIR/heal-note-503" ] && {
           touch "$STATE_DIR/heal-note-503"
           EVTITLE+=("App meldet Datenbankfehler")
-          EVENTS+=("Die App antwortet mit 503: Sie erreicht die Datenbank nicht. Ein Neustart der App würde nicht helfen, darum wurde nichts neu gestartet. Bitte prüfen: docker compose ps db / docker compose logs db")
+          EVENTS+=("Selbstheilung: Ein Neustart der App würde nicht helfen, darum wurde nichts neu gestartet. $HEALTH_503")
         }
         return 0
       fi
@@ -399,7 +474,9 @@ heal() {
         }
       elif [ $(( NOW - last )) -ge $(( HEAL_COOLDOWN_MIN * 60 )) ]; then
         echo "$NOW" >> "$hf"
+        touch "$STATE_DIR/heal-halb"
         if timeout 120 docker compose restart app >> "$LOG" 2>&1; then
+          rm -f "$STATE_DIR/heal-halb"
           EVTITLE+=("App neu gestartet")
           EVENTS+=("Selbstheilung: Die App hat ${runs} Läufe in Folge nicht geantwortet (Status $HEALTH_CODE) und wurde neu gestartet. Antwortet sie danach weiter nicht, folgt der nächste Versuch frühestens in ${HEAL_COOLDOWN_MIN} Minuten (höchstens ${HEAL_APP_PER_DAY} pro Tag).")
           log "Selbstheilung: App neu gestartet"
@@ -416,16 +493,27 @@ heal() {
 }
 
 # --- Ablauf -----------------------------------------------------------------
-RAM_PCT=""; CPU_PCT=""; HEALTH_T=""; HEALTH_CODE=""; PER_CORE=0
+RAM_PCT=""; CPU_PCT=""; HEALTH_T=""; HEALTH_CODE=""; PER_CORE=0; HEALTH_503=""; APP_STATUS=""
 RAM_LINE=""; SWAP_LINE=""; CPU_LINE=""; DISK_LINES=""; DOCKER_LINE=""; HEALTH_LINE=""
 
 if [ "$MODE" != "status" ]; then
-  if [ -z "$ALERT_EMAIL" ]; then
-    log "ALERT_EMAIL fehlt in .env — keine Überwachung möglich."
+  # Ohne Empfänger lassen sich keine Mails verschicken; geprüft und geheilt
+  # wird trotzdem, das Ergebnis steht im Protokoll.
+  if [ -z "$ALERT_EMAIL" ] && [ "$MODE" != "pruefen" ]; then
+    [ "$MODE" = "melden" ] && log "Nicht gemeldet (ALERT_EMAIL fehlt in .env): ${2:-}"
     echo "ALERT_EMAIL fehlt in .env — bitte dort die Empfängeradresse eintragen." >&2
     exit 1
   fi
   mkdir -p "$STATE_DIR" 2>/dev/null || { echo "Kann $STATE_DIR nicht anlegen (mit sudo ausführen?)" >&2; exit 1; }
+fi
+if [ "$MODE" = "melden" ]; then
+  title="${2:?Titel fehlt}"; text="$(cat)"
+  if send_mail "Server $HOST: $title" "$text"$'\n\n'"Stand $(date '+%d.%m.%Y %H:%M:%S') auf $HOST"; then
+    log "Meldung gesendet: $title"; exit 0
+  fi
+  log "Senden fehlgeschlagen, folgt beim nächsten Lauf: $title"
+  queue_event "$title" "$title: $text" "$QUEUE"
+  exit 1
 fi
 if [ "$MODE" = "status" ]; then
   STATE_DIR="$(mktemp -d /tmp/driveonpoint-status.XXXXXX)" || exit 1
@@ -436,7 +524,13 @@ elif [ "$MODE" = "pruefen" ] && command -v flock >/dev/null; then
   flock -n 9 || { log "Vorheriger Lauf läuft noch — übersprungen."; exit 0; }
 fi
 
-check_ram; check_cpu; check_disk; check_docker; check_health; check_boot
+check_ram; check_cpu; check_disk; check_docker; check_health; check_backup; check_boot
+
+ausgesetzt() { case "$1" in container:*|health|healthslow) wartung_aktiv ;; *) false ;; esac; }
+if wartung_aktiv; then
+  HEALTH_LINE+=$'\n'"Wartung angekündigt ($WARTUNG_DATEI): Container und Erreichbarkeit werden nicht gemeldet."
+  for key in "${!PROBLEM[@]}"; do ausgesetzt "$key" && unset "PROBLEM[$key]"; done
+fi
 
 if [ "$MODE" = "status" ]; then
   summary
@@ -485,6 +579,7 @@ done
 for f in "$STATE_DIR"/p-*; do
   [ -e "$f" ] || continue
   read -r count alerted key < "$f"
+  ausgesetzt "$key" && continue   # nicht behoben, nur gerade nicht geprüft
   if [ -z "${PROBLEM[$key]+x}" ]; then
     [ "$alerted" -gt 0 ] && GONE+=("$key")
     rm -f "$f"
@@ -492,6 +587,7 @@ for f in "$STATE_DIR"/p-*; do
 done
 
 heal
+[ -n "$ALERT_EMAIL" ] && load_events
 
 if [ "${#NEW[@]}" -gt 0 ] || [ "${#REPEATED[@]}" -gt 0 ] || [ "${#EVENTS[@]}" -gt 0 ]; then
   body=""
@@ -502,17 +598,22 @@ if [ "${#NEW[@]}" -gt 0 ] || [ "${#REPEATED[@]}" -gt 0 ] || [ "${#EVENTS[@]}" -g
   SUBJ+=("${EVTITLE[@]}")
   subject="Server $HOST: ${SUBJ[0]}"
   [ "${#SUBJ[@]}" -gt 1 ] && subject+=" (+$(( ${#SUBJ[@]} - 1 )) weitere)"
-  if send_mail "$subject" "$body"; then log "Warnung gesendet: $subject"; else
+  if [ -z "$ALERT_EMAIL" ]; then log "Nicht gemeldet (ALERT_EMAIL fehlt in .env): $subject"
+  elif send_mail "$subject" "$body"; then log "Warnung gesendet: $subject"; rm -f "$QUEUE.aktiv"; else
     log "Senden der Warnung fehlgeschlagen: $subject"
+    save_events
     # Zähler zurücksetzen, damit beim nächsten Lauf erneut versucht wird.
-    for f in "$STATE_DIR"/p-*; do [ -e "$f" ] || continue; read -r c a k < "$f"; printf '%s 0 %s\n' "$c" "$k" > "$f"; done
+    for f in "$STATE_DIR"/p-*; do [ -e "$f" ] || continue; read -r c _ k < "$f"; printf '%s 0 %s\n' "$c" "$k" > "$f"; done
   fi
 fi
 
-if [ "${#GONE[@]}" -gt 0 ]; then
+if [ "${#GONE[@]}" -gt 0 ] && [ -n "$ALERT_EMAIL" ]; then
   body="Folgendes hat sich wieder normalisiert:"$'\n'
   for k in "${GONE[@]}"; do body+="  - $(label "$k")"$'\n'; done
   body+=$'\n'"$(summary)"
-  if send_mail "Server $HOST: wieder in Ordnung" "$body"; then log "Entwarnung gesendet"; else log "Senden der Entwarnung fehlgeschlagen"; fi
+  if send_mail "Server $HOST: wieder in Ordnung" "$body"; then log "Entwarnung gesendet"; else
+    log "Senden der Entwarnung fehlgeschlagen, folgt beim nächsten Lauf"
+    for k in "${GONE[@]}"; do queue_event "Wieder in Ordnung: $(label "$k")" "Wieder in Ordnung: $(label "$k")" "$QUEUE"; done
+  fi
 fi
 exit 0

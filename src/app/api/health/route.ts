@@ -1,14 +1,15 @@
-import { sql } from "drizzle-orm";
-import { db } from "@/lib/db";
+import { databaseStatus } from "@/lib/db/readiness";
 
 export const dynamic = "force-dynamic";
 
-/** Prüft, ob die Anwendung ihre Datenbank erreicht. Für Docker und Monitoring. */
+/**
+ * Prüft, ob die Anwendung ihre Datenbank erreicht und diese auf Stand ist.
+ * Für Docker und die Serverüberwachung (deploy/ressourcen.sh) — sie liest den
+ * Text mit, beim Umformulieren dort nachziehen. Öffentlich erreichbar, darum
+ * keine Einzelheiten; die stehen im Protokoll des Containers.
+ */
 export async function GET() {
-  try {
-    await db.execute(sql`select 1`);
-    return Response.json({ status: "ok" });
-  } catch {
-    return Response.json({ status: "datenbank nicht erreichbar" }, { status: 503 });
-  }
+  const status = await databaseStatus();
+  if (status === "ok") return Response.json({ status });
+  return Response.json({ status: `datenbank ${status}` }, { status: 503 });
 }

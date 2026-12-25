@@ -2,11 +2,24 @@ node_modules
 .next
 .git
 .gitignore
+.dockerignore
 .env
 .env.*
 !.env.example
 npm-debug.log*
+*.log
+*.tsbuildinfo
+# Datenbank-Sicherungen haben im Abbild nichts verloren. Bewusst nicht *.sql:
+# unter drizzle/ liegen die Migrationen.
+*.sql.gz
+*.sql.gpg
+*.dump
+*.dump.gpg
+*.backup
 README.md
 docker-compose*.yml
 Dockerfile
+Caddyfile
+deploy
+.claude
 .DS_Store

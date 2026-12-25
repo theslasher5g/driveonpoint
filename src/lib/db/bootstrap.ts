@@ -3,8 +3,10 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { hash as argonHash } from "@node-rs/argon2";
 import { eq, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
-import { db, pool } from "./index";
+import { Client } from "pg";
+import { connectionString, db } from "./index";
 import { lessonTypes, pricePackages, staff, staffLessonTypes } from "./schema";
 
 /**
@@ -25,7 +27,7 @@ const LOCK_KEY = 4_919_233_071;
  *
  * Bei den Kursen ist `durationMinutes` nur ein Vorschlag fürs Formular: die
  * Zeiten kommen aus dem eingetragenen Kurstermin, auf Wunsch mit 2. Kurstag
- * (VKU an zwei Abenden, Nothilfekurs Freitag und Samstag oder ein ganzer Tag).
+ * (VKU an vier Tagen, Nothilfekurs Freitag und Samstag oder ein ganzer Tag).
  */
 const OFFERS = [
   {
@@ -43,8 +45,8 @@ const OFFERS = [
   {
     slug: "vku",
     name: "Verkehrskundeunterricht",
-    shortDescription: "8 Lektionen an 2 Abenden, inklusive Unterlagen",
-    durationMinutes: 180,
+    shortDescription: "8 Stunden an 4 Tagen, inklusive Unterlagen",
+    durationMinutes: 120,
     bufferMinutes: 0,
     priceRappen: 18000,
     reducedPriceRappen: null,
@@ -134,12 +136,20 @@ function migrationsFolder(): string {
 export async function bootstrapDatabase(): Promise<void> {
   // Starten mehrere Container gleichzeitig, darf nur einer migrieren.
   // Die Sperre wird beim Beenden der Verbindung automatisch freigegeben.
-  const client = await pool.connect();
+  //
+  // Eigene Verbindung statt einer aus dem Pool: dort bricht eine Abfrage nach
+  // 30 Sekunden ab, und das Warten auf die Sperre oder eine Migration über
+  // eine grosse Tabelle darf länger dauern.
+  const client = new Client({ connectionString, connectionTimeoutMillis: 10_000 });
+  // Bricht die Verbindung zwischen zwei Abfragen ab, beendete das unbehandelte
+  // Ereignis sonst den Prozess. Die nächste Abfrage scheitert ohnehin.
+  client.on("error", () => {});
 
   try {
+    await client.connect();
     await client.query("select pg_advisory_lock($1)", [LOCK_KEY]);
 
-    await migrate(db, { migrationsFolder: migrationsFolder() });
+    await migrate(drizzle(client), { migrationsFolder: migrationsFolder() });
 
     for (const offer of OFFERS) {
       const [existing] = await db
@@ -170,8 +180,7 @@ export async function bootstrapDatabase(): Promise<void> {
 
     await createFirstAdmin();
   } finally {
-    await client.query("select pg_advisory_unlock($1)", [LOCK_KEY]).catch(() => {});
-    client.release();
+    await client.end().catch(() => {});
   }
 }
 

@@ -19,11 +19,11 @@ case "$NAME" in
   *) echo "Aufruf: $0 aufraeumen|stuendlich" >&2; exit 2 ;;
 esac
 
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
+# shellcheck source=deploy/gemeinsam.sh
+. deploy/gemeinsam.sh
 
-# Umschliessende Anführungszeichen entfernen — docker compose akzeptiert
-# CRON_SECRET="…" in der .env, curl würde sie sonst mitschicken.
-CRON_SECRET="$(grep -E '^CRON_SECRET=' .env | head -n1 | cut -d= -f2- | sed -E 's/^["'\'']//; s/["'\'']$//')"
+CRON_SECRET="$(envget CRON_SECRET)"
 LOG="/var/log/driveonpoint-${NAME}.log"
 
 {
@@ -33,8 +33,9 @@ LOG="/var/log/driveonpoint-${NAME}.log"
     echo "CRON_SECRET fehlt in .env — Lauf übersprungen."
   # Kopfzeile über stdin statt als Argument: Argumente stehen für jeden
   # Benutzer des Servers in der Prozessliste (ps), stdin nicht.
+  # Mit Zeitlimit, sonst stapeln sich bei hängender Anwendung die Läufe.
   elif printf 'Authorization: Bearer %s\n' "$CRON_SECRET" \
-      | curl -fsS -X POST -H @- "http://127.0.0.1:3000/api/cron/${NAME}"; then
+      | curl -fsS --connect-timeout 10 --max-time 900 -X POST -H @- "http://127.0.0.1:3000/api/cron/${NAME}"; then
     echo
     echo "OK"
   else

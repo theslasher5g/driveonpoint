@@ -12,6 +12,25 @@ const config: NextConfig = {
     // zweite Anfrage warten. Lighthouse zählte die Datei als "blockierend".
     // Erlaubt, weil die CSP Stile ohnehin mit 'unsafe-inline' zulässt.
     inlineCss: true,
+    // Next hält den Körper jeder Anfrage im Speicher, solange die Middleware
+    // läuft — ab Werk bis 10 MB pro Verbindung. Ein paar hundert absichtlich
+    // nie beendete Anfragen füllten so den Arbeitsspeicher. Das grösste
+    // Formular (Kontakt) braucht wenige KB; Caddy weist schon ab 64 KB ab
+    // (siehe Caddyfile), hier steht der Rückfall für Zugriffe ohne Caddy.
+    // Nie unter die Grenze von Caddy setzen: Next lehnt Grösseres nicht ab,
+    // sondern schneidet den Rest still weg.
+    middlewareClientMaxBodySize: "1mb",
+  },
+  /**
+   * Nur unsere eigenen Bilder, nur die eine verwendete Qualität. Ohne die
+   * Liste ruft /_next/image?url=… jeden Pfad der Anwendung auf, auch
+   * /api/…, und rechnet jede der 100 Qualitätsstufen einzeln. Ein `quality`
+   * an einem <Image> braucht hier einen Eintrag, ein Bild ausserhalb von
+   * public/images ebenso — sonst antwortet Next mit 400.
+   */
+  images: {
+    localPatterns: [{ pathname: "/images/**", search: "" }],
+    qualities: [75],
   },
   serverExternalPackages: ["@node-rs/argon2", "pg", "nodemailer"],
 

@@ -11,6 +11,10 @@ services:
   db:
     ports:
       - "127.0.0.1:5432:5432"
+    # Das Netz "back" ist nach aussen abgeschottet, dort bleiben
+    # veröffentlichte Ports unerreichbar.
+    networks:
+      - post
 
   mail:
     image: axllent/mailpit:v1.21

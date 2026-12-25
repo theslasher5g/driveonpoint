@@ -23,17 +23,10 @@ export async function register() {
     const { assertEnvironment } = await import("./lib/env");
     assertEnvironment();
 
-    const { bootstrapDatabase } = await import("./lib/db/bootstrap");
-
-    try {
-      await bootstrapDatabase();
-    } catch (error) {
-      // Nicht beenden: steht die Datenbank beim Start noch nicht bereit,
-      // soll der Container nicht in eine Neustartschleife laufen. Die
-      // Bereitschaftsprüfung unter /api/health meldet den Zustand, und der
-      // nächste Neustart versucht es erneut.
-      console.error("Datenbank konnte nicht vorbereitet werden:", error);
-    }
+    // Beendet den Prozess auch bei einem Fehler nicht: eine Neustartschleife
+    // hilft niemandem. Den Zustand meldet /api/health.
+    const { prepareDatabase } = await import("./lib/db/readiness");
+    await prepareDatabase();
 
     // Meldet per Mail, wenn Mailversand oder Cron-Läufe stillstehen.
     const { startWatchdog } = await import("./lib/monitoring");

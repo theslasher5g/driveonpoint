@@ -3,9 +3,16 @@ node_modules
 out
 build
 .env
-.env.local
-.env.production
+.env.*
+!.env.example
 *.log
 .DS_Store
 next-env.d.ts
-tsconfig.tsbuildinfo
+*.tsbuildinfo
+# Datenbank-Sicherungen enthalten Kundendaten. Bewusst nicht *.sql: unter
+# drizzle/ liegen die Migrationen.
+*.sql.gz
+*.sql.gpg
+*.dump
+*.dump.gpg
+*.backup

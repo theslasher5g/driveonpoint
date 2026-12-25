@@ -1,3 +1,11 @@
+# Ohne Grenze wächst das Protokoll eines Containers, bis die Festplatte voll ist
+# und die Datenbank nicht mehr schreiben kann.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     image: postgres:17-alpine
@@ -14,8 +22,15 @@ services:
     # Obergrenze, damit ein Ausreisser nicht den ganzen Server in die Knie
     # zwingt (siehe README, "Speicher"). Bei Bedarf in .env anheben.
     mem_limit: ${DB_MEM_LIMIT:-1g}
+    logging: *logging
+    # Nur die Rechte, mit denen das Abbild beim Start auf den Benutzer
+    # "postgres" wechselt und das Datenverzeichnis übernimmt.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     networks:
-      - internal
+      - back
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-driveonpoint} -d ${POSTGRES_DB:-driveonpoint}"]
       interval: 10s
@@ -24,7 +39,7 @@ services:
       start_period: 15s
 
   # Nur ausgehender Versand (noreply@). Kein offener Relay: erreichbar
-  # ausschliesslich im internen Docker-Netz, kein Port auf dem Host.
+  # ausschliesslich im Docker-Netz "post", kein Port auf dem Host.
   #
   # Optional: läuft nur mit, wenn er per --profile mail angefordert wird
   # (siehe "docker compose --profile mail up -d --build" weiter unten). Ohne
@@ -42,8 +57,9 @@ services:
       TZ: Europe/Zurich
     volumes:
       - dkim-keys:/etc/opendkim/keys
+    logging: *logging
     networks:
-      - internal
+      - post
 
   app:
     build:
@@ -86,18 +102,32 @@ services:
     # Harte Grenze des Containers: Wird sie erreicht, startet nur die
     # Anwendung neu (restart: unless-stopped), der Rest des Servers bleibt heil.
     mem_limit: ${APP_MEM_LIMIT:-1536m}
+    logging: *logging
+    # Wer über eine Lücke Code in der Anwendung ausführt, soll sich dort weder
+    # festsetzen noch mehr Rechte holen: Dateisystem schreibgeschützt, keine
+    # Sonderrechte. Schreiben darf sie nur in flüchtigen Speicher — nach
+    # .next/cache kommen die verkleinerten Bilder.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.next/cache:size=64m,uid=1001,gid=1001,mode=0755
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     ports:
       # Nur auf localhost — zum Testen per SSH-Tunnel (siehe README). Öffentlich
       # erreichbar wird die Anwendung ausschliesslich über den proxy-Dienst unten.
       - "127.0.0.1:3000:3000"
     networks:
-      - internal
+      - front
+      - back
+      - post
 
   # Reverse Proxy mit automatischem TLS-Zertifikat (Let's Encrypt). Braucht
   # eine echte Domain, die per DNS bereits auf diesen Server zeigt — ohne
   # das schlägt die Zertifikatsanfrage fehl. Ohne gesetztes SITE_ADDRESS
-  # (siehe .env) hört Caddy stattdessen auf Port 80 ohne TLS, zum ersten
-  # Testen ohne Domain.
+  # (siehe .env) hört Caddy stattdessen auf Port 80 ohne TLS — auch dann
+  # öffentlich, für jeden, der die IP-Adresse des Servers kennt.
   proxy:
     image: caddy:2-alpine
     restart: unless-stopped
@@ -107,6 +137,11 @@ services:
       SITE_ADDRESS: ${SITE_ADDRESS:-:80}
       WWW_ADDRESS: ${WWW_ADDRESS:-http://127.0.0.1:8081}
     mem_limit: ${PROXY_MEM_LIMIT:-256m}
+    logging: *logging
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -115,7 +150,7 @@ services:
       - "80:80"
       - "443:443"
     networks:
-      - internal
+      - front
 
 volumes:
   db-data:
@@ -123,6 +158,14 @@ volumes:
   caddy-data:
   caddy-config:
 
+# Getrennt, damit der von aussen erreichbare Proxy weder an die Datenbank noch
+# an den Mailversand kommt. "back" hat zudem keinen Weg ins Internet: die
+# Datenbank braucht keinen.
 networks:
-  internal:
+  front:
+    driver: bridge
+  back:
+    driver: bridge
+    internal: true
+  post:
     driver: bridge

@@ -5,6 +5,18 @@ WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci
 
+# Prüfsumme über alles, was in den Bau eingeht. deploy/docker-updates.sh rechnet
+# sie mit derselben Stufe über das Verzeichnis auf dem Server nach und baut nur
+# neu, wenn sie zum laufenden Container passt — sonst brächte das wöchentliche
+# Update Programmcode mit, den noch niemand bewusst aufgeschaltet hat.
+FROM node:22-bookworm-slim AS stand
+WORKDIR /quellen
+COPY . .
+RUN find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d" " -f1 > /quellstand
+
+FROM scratch AS quellstand
+COPY --from=stand /quellstand /quellstand
+
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -29,6 +41,7 @@ COPY --from=builder /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/drizzle ./drizzle
+COPY --from=stand /quellstand ./quellstand
 
 USER nextjs
 EXPOSE 3000

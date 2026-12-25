@@ -14,32 +14,63 @@ import { ipFromHeaders, networkKey } from "./lib/ip";
  * zählt mit. Bei 300 stiess schnelles Klicken durch die Menüs ans Limit und
  * bekam statt der Seite eine unverständliche Fehlermeldung.
  *
- * Ausnahmen gibt es keine: Docker-Lebenszeichen und Cron rufen die Anwendung
- * direkt ohne Proxy auf und teilen sich den Zähler "direkt", ein paar
- * Aufrufe pro Minute. Alles von aussen kommt über Caddy und trägt eine
- * Adresse.
+ * Bilder und der Bildverkleinerer (/_next/image) zählen mit: ein falscher
+ * Pfad darunter rendert die 404-Seite, eine neue Grösse rechnet mehrere
+ * hundert Millisekunden. Nur die gebauten Dateien unter /_next/static und
+ * die paar festen Dateien im matcher bleiben aussen vor.
+ *
+ * Einzige Ausnahme sind Aufrufe vom Server selbst: Lebenszeichen, Cron und
+ * die Originalbilder, die der Bildverkleinerer intern nachlädt. Sie laufen
+ * nicht über Caddy; Next trägt dafür die private Adresse der Gegenstelle ein.
+ * Unter einem gemeinsamen Zähler könnte jemand den Bildverkleinerer mit
+ * falschen Pfaden beschäftigen, bis Bilder oder das Lebenszeichen 429
+ * bekommen — und die Serverüberwachung die Anwendung neu startet.
  *
  * Im Speicher des Prozesses statt in der Datenbank: es geht um Tempo, nicht
  * um Genauigkeit, und die Anwendung läuft als ein einzelner Prozess. Die
  * genauen Limits für Buchen, Anmelden & Co. bleiben in lib/rate-limit.
  */
 const LIMIT_PER_MINUTE = 600;
+/**
+ * Zusätzliche, engere Grenze für die Seiten, die freie Termine ausrechnen
+ * (60 bis 110 ms Rechenzeit pro Aufruf, ein Mehrfaches der übrigen).
+ * Mit 600 davon pro Minute belegte ein einzelner Anschluss einen ganzen
+ * Prozessorkern — auf dem kleinen Server die Hälfte von allem.
+ *
+ * 180 statt weniger: eine Schule oder ein Mobilfunknetz teilt sich eine
+ * Adresse. Jede Seite lädt die Links auf Startseite und Buchung vor, das
+ * sind mit dem Aufruf selbst rund zwei Treffer pro Seite. Eine Klasse, die
+ * gemeinsam bucht, hat so Platz für 90 Seitenaufrufe pro Minute.
+ */
+const LIMIT_EXPENSIVE_PER_MINUTE = 180;
+const EXPENSIVE_PATHS = new Set(["/", "/buchen"]);
+/** Vom Server selbst aufgerufen, siehe oben — nur von privaten Adressen. */
+const INTERNAL_PATHS = /^\/(api\/health$|api\/cron\/|images\/)/;
+const PRIVATE_ADDRESS = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd])/i;
 const WINDOW_MS = 60_000;
 /** Obergrenze der Liste; darüber fliegt der älteste Eintrag. */
 const MAX_TRACKED = 20_000;
 /** In Reihenfolge des Fensterbeginns: vorne steht immer der älteste. */
-const windows = new Map<string, { start: number; count: number }>();
+const windows = new Map<string, { start: number; count: number; expensive: number }>();
 
 function overLimit(request: NextRequest): boolean {
   const now = Date.now();
   const hops = Number(process.env.TRUST_PROXY_HOPS) || 1;
   const ip = ipFromHeaders(request.headers.get("x-forwarded-for"), null, hops);
+  const path = request.nextUrl.pathname;
+  if ((!ip || PRIVATE_ADDRESS.test(ip)) && INTERNAL_PATHS.test(path)) return false;
   const key = ip ? networkKey(ip) : "direkt";
+  const expensive = EXPENSIVE_PATHS.has(path) ? 1 : 0;
 
   const current = windows.get(key);
   if (current && now - current.start <= WINDOW_MS) {
     current.count += 1;
-    return current.count > LIMIT_PER_MINUTE;
+    current.expensive += expensive;
+    // Die engere Grenze sperrt nur die teuren Seiten, nicht den Rest.
+    return (
+      current.count > LIMIT_PER_MINUTE ||
+      (expensive === 1 && current.expensive > LIMIT_EXPENSIVE_PER_MINUTE)
+    );
   }
   // Neues Fenster ans Ende, damit die Reihenfolge stimmt. Abgelaufene
   // Einträge vorne wegräumen; ist die Liste trotzdem voll, den ältesten —
@@ -49,7 +80,7 @@ function overLimit(request: NextRequest): boolean {
     if (now - value.start <= WINDOW_MS && windows.size < MAX_TRACKED) break;
     windows.delete(oldest);
   }
-  windows.set(key, { start: now, count: 1 });
+  windows.set(key, { start: now, count: 1, expensive });
   return false;
 }
 
@@ -124,7 +155,7 @@ export function middleware(request: NextRequest) {
   response.headers.set("X-DNS-Prefetch-Control", "off");
   response.headers.set(
     "Permissions-Policy",
-    "camera=(), microphone=(), geolocation=(), interest-cohort=(), payment=()",
+    "camera=(), microphone=(), geolocation=(), payment=()",
   );
   response.headers.set("Cross-Origin-Opener-Policy", "same-origin");
   response.headers.set("Cross-Origin-Resource-Policy", "same-origin");
@@ -141,11 +172,13 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    // Statische Dateien brauchen die Kopfzeilen nicht und würden sonst bei
-    // jedem Bild durch die Middleware laufen.
+    // Gebaute Skripte, Stile und Schriften brauchen die Kopfzeilen nicht und
+    // würden sonst bei jeder Datei durch die Middleware laufen.
     // Vorabladen läuft bewusst auch hindurch: die Kopfzeilen dafür kann
     // jeder selbst setzen, und die Seite wird trotzdem gerendert — sonst
     // liesse sich die Bremse oben damit umgehen.
-    "/((?!_next/static|_next/image|fonts/|images/|favicon.ico|icon.svg|icon.png|apple-icon.png|robots.txt|sitemap.xml).*)",
+    // Die einzelnen Dateien enden mit "$": als blosser Anfang geschrieben
+    // liesse /robots.txt-irgendwas die Bremse und die Kopfzeilen aus.
+    "/((?!_next/static/|(?:favicon\\.ico|icon\\.svg|icon\\.png|apple-icon\\.png|robots\\.txt|sitemap\\.xml)$).*)",
   ],
 };

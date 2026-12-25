@@ -1,5 +1,43 @@
+{
+	servers {
+		timeouts {
+			# Wer Kopfzeilen oder Formulardaten absichtlich nur tröpfeln lässt,
+			# belegt sonst unbegrenzt Verbindungen und Speicher.
+			read_header 10s
+			read_body 20s
+			idle 2m
+		}
+	}
+}
+
 {$SITE_ADDRESS} {
-	reverse_proxy app:3000
+	# Es gibt keine Datei-Uploads; das grösste Formular (Kontakt, 2000 Zeichen)
+	# braucht samt Umgebung unter 20 KB. Muss unter middlewareClientMaxBodySize
+	# in next.config.ts bleiben.
+	request_body {
+		max_size 64KB
+	}
+
+	# Für alles, was nicht durch src/middleware.ts läuft (Skripte, Schriften,
+	# robots.txt). Das "?" setzt die Kopfzeile nur, wenn die Anwendung sie nicht
+	# schon mitgibt — sonst stünde sie doppelt in der Antwort.
+	header {
+		?X-Content-Type-Options "nosniff"
+		?Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+	}
+
+	# Beim Ausrollen ist die Anwendung ein paar Sekunden weg. So lange warten
+	# die Anfragen hier, statt dass die Kundschaft "502 Bad Gateway" sieht.
+	#
+	# request_buffers: Caddy sammelt eine Anfrage vollständig ein, bevor er sie
+	# weiterreicht. Die Anwendung hielte jede angefangene, nie beendete Anfrage
+	# mehrfach im Speicher, bis das System sie beendet.
+	# Gleich gross wie max_size, damit nie ein Rest durchrutscht.
+	reverse_proxy app:3000 {
+		request_buffers 64KB
+		lb_try_duration 15s
+		lb_try_interval 250ms
+	}
 }
 
 # www. leitet dauerhaft auf die Hauptadresse um, damit Suchmaschinen nur eine

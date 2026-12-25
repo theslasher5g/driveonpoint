@@ -2,8 +2,17 @@
 
 import { z } from "zod";
 import { redeemSolution } from "@/lib/captcha";
-import { escapeHtml, mailLayout, sendMail } from "@/lib/mail";
-import { blockIp, blockedUntil, consume } from "@/lib/rate-limit";
+import { admitAttempt, claimMailTo, claimQuota } from "@/lib/form-guard";
+import {
+  BAD_CHARACTERS,
+  mailAddress,
+  personName,
+  phoneNumber,
+  text,
+  withoutControls,
+} from "@/lib/form-input";
+import { escapeHtml, isRecipientRejected, mailLayout, sendMail } from "@/lib/mail";
+import { rawPhoneFrom } from "@/lib/phone";
 import { clientIp } from "@/lib/request";
 import { site } from "@/lib/site";
 
@@ -19,36 +28,40 @@ export async function sendContactAction(
   previous: ContactState,
   formData: FormData,
 ): Promise<ContactState> {
-  const result = await sendContact(previous, formData);
+  let result: ContactState;
+  try {
+    result = await sendContact(previous, formData);
+  } catch (error) {
+    // Etwa die Datenbank kurz weg: das Formular soll mit der getippten
+    // Nachricht stehen bleiben, nicht einer Fehlerseite weichen.
+    console.error("Kontaktanfrage ist fehlgeschlagen:", error);
+    result = {
+      error: `Das hat gerade nicht geklappt, der Fehler liegt bei uns. Versuch es in ein paar Minuten noch einmal oder ruf uns an: ${site.contact.phone}`,
+    };
+  }
   if (result.ok) return result;
 
-  const values: Record<string, string> = {};
-  for (const key of ["name", "email", "telefon", "nachricht"]) {
-    const value = formData.get(key);
-    if (typeof value === "string") values[key] = value.slice(0, 2100);
-  }
-  return { ...result, values };
+  return {
+    ...result,
+    values: {
+      name: text(formData, "name").slice(0, 600),
+      email: text(formData, "email").slice(0, 600),
+      telefon: rawPhoneFrom(formData),
+      nachricht: text(formData, "nachricht").slice(0, 2100),
+    },
+  };
 }
 
 const schema = z.object({
-  name: z.string().trim().min(2, "Bitte gib deinen Namen an.").max(120, "Der Name ist zu lang."),
-  email: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .max(180, "Die Adresse ist zu lang.")
-    .email("Diese Mailadresse stimmt nicht."),
-  telefon: z
-    .string()
-    .trim()
-    .min(6, "Bitte gib eine Telefonnummer an.")
-    .max(30, "Die Nummer ist zu lang.")
-    .regex(/^[0-9+().\s/-]+$/, "Die Nummer enthält unerlaubte Zeichen."),
+  name: personName,
+  email: mailAddress,
+  telefon: phoneNumber,
   nachricht: z
     .string()
     .trim()
     .min(10, "Schreib bitte ein paar Worte mehr.")
-    .max(2000, "Die Nachricht ist zu lang."),
+    .max(2000, "Die Nachricht ist zu lang.")
+    .refine(withoutControls, BAD_CHARACTERS),
 });
 
 async function sendContact(
@@ -56,26 +69,14 @@ async function sendContact(
   formData: FormData,
 ): Promise<ContactState> {
   const ip = await clientIp();
-
-  if (await blockedUntil(ip)) {
-    return { error: "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut." };
-  }
-
-  if ((formData.get("website") as string | null)?.length) {
-    await blockIp(ip, 60, "Formularfalle im Kontaktformular ausgelöst");
-    return { error: "Die Anfrage konnte nicht verarbeitet werden." };
-  }
-
-  const verdict = await consume(`kontakt:${ip}`, 5, 3600);
-  if (!verdict.ok) {
-    return { error: "Zu viele Nachrichten von dieser Verbindung. Bitte versuche es später." };
-  }
+  const refused = await admitAttempt("kontakt", ip, formData);
+  if (refused) return { error: refused };
 
   const parsed = schema.safeParse({
-    name: formData.get("name"),
-    email: formData.get("email"),
-    telefon: formData.get("telefon") ?? "",
-    nachricht: formData.get("nachricht"),
+    name: text(formData, "name"),
+    email: text(formData, "email"),
+    telefon: rawPhoneFrom(formData),
+    nachricht: text(formData, "nachricht"),
   });
 
   if (!parsed.success) {
@@ -96,6 +97,12 @@ async function sendContact(
   }
 
   const input = parsed.data;
+
+  if (!(await claimQuota("kontakt", ip))) {
+    return {
+      error: `Zu viele Nachrichten von dieser Verbindung. Bitte versuche es später oder ruf uns an: ${site.contact.phone}`,
+    };
+  }
 
   try {
     await sendMail({
@@ -129,7 +136,11 @@ async function sendContact(
   }
 
   // Eingangsbestätigung an die absendende Person — nur, wenn der Versand
-  // an uns geklappt hat.
+  // an uns geklappt hat. Ohne den Text der Nachricht: die Adresse ist frei
+  // wählbar, sonst liesse sich über unsere Domain beliebiger Inhalt an Fremde
+  // verschicken. Ist das Kontingent dieser Adresse aufgebraucht, geht keine
+  // weitere raus; bei uns angekommen ist die Anfrage trotzdem.
+  if (!(await claimMailTo(input.email, "bestaetigung"))) return { ok: true };
   try {
     await sendMail({
       to: input.email,
@@ -137,10 +148,9 @@ async function sendContact(
       text: [
         `Hallo ${input.name}`,
         "",
-        `Wir haben deine Nachricht erhalten und melden uns innert zwei Werktagen.`,
+        "Wir haben deine Nachricht erhalten und melden uns innert zwei Werktagen.",
         "",
-        "Deine Nachricht:",
-        input.nachricht,
+        "Hast du uns nicht geschrieben? Dann ignoriere diese Mail.",
         "",
         `${site.legalName}, ${site.contact.phone}`,
       ].join("\n"),
@@ -148,12 +158,22 @@ async function sendContact(
         "Deine Anfrage ist angekommen",
         `<p style="margin:0 0 16px;">Hallo ${escapeHtml(input.name)}</p>
 <p style="margin:0 0 16px;">Wir haben deine Nachricht erhalten und melden uns innert zwei Werktagen.</p>
-<p style="margin:0 0 8px;font-weight:700;">Deine Nachricht</p>
-<p style="margin:0;white-space:pre-wrap;color:#515052;">${escapeHtml(input.nachricht)}</p>`,
+<p style="margin:0;color:#515052;font-size:14px;">Hast du uns nicht geschrieben? Dann ignoriere diese Mail.</p>`,
       ),
     });
   } catch (error) {
     console.error("Eingangsbestätigung konnte nicht versendet werden:", error);
+    // Vertippt: unsere Antwort käme nie an. Lieber gleich nachfragen, auch
+    // wenn die Anfrage danach zweimal im Postfach liegt.
+    if (isRecipientRejected(error)) {
+      return {
+        error: "Bitte prüfe die markierten Felder.",
+        fieldErrors: {
+          email:
+            "An diese Adresse lässt sich keine Mail zustellen, unsere Antwort käme nicht an. Hast du dich vertippt?",
+        },
+      };
+    }
   }
 
   return { ok: true };

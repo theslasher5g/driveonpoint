@@ -17,10 +17,12 @@ import {
 } from "@/lib/booking";
 import { COURSE_SESSIONS_SHOWN } from "@/lib/course-horizon";
 import type { LessonType } from "@/lib/db/schema";
+import { isDayParam, slugParam } from "@/lib/form-input";
 import { withSoftHyphens } from "@/lib/hyphenate";
 import { site } from "@/lib/site";
 import { daysBetween, formatDayLong, formatDayShort, formatChf, todayInZurich, zurichTime } from "@/lib/time";
 import { fullCourseSessions, type FullSession } from "@/lib/waitlist";
+import { MAX_TERMINE } from "./holds";
 
 export const dynamic = "force-dynamic";
 
@@ -33,10 +35,12 @@ export const metadata: Metadata = {
 };
 
 type Params = Promise<{
-  angebot?: string;
-  tag?: string;
-  zeit?: string;
+  angebot?: string | string[];
+  tag?: string | string[];
+  zeit?: string | string[];
   termin?: string | string[];
+  /** Vorauswahl der Fahrstunden, siehe FahrstundeSlotSelector. */
+  auswahl?: string | string[];
 }>;
 
 export default async function BuchenPage({ searchParams }: { searchParams: Params }) {
@@ -44,8 +48,9 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
 
   if (!params.angebot) return <ChooseOffer />;
 
-  const lessonType = await lessonTypeBySlug(params.angebot);
-  if (!lessonType || !lessonType.active) return <ChooseOffer unknown={params.angebot} />;
+  const slug = slugParam(params.angebot);
+  const lessonType = slug ? await lessonTypeBySlug(slug) : null;
+  if (!lessonType || !lessonType.active) return <ChooseOffer unknown />;
 
   const promotions = await activePromotions();
   const priced = applyPromotions(lessonType, promotions);
@@ -55,7 +60,7 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
   // Termin gewählt (tag/zeit): nur diesen einen Tag rechnen, nicht die
   // ganze Liste. Ein Tag ausserhalb des Buchungszeitraums führt zur Liste.
   const chosenDay =
-    params.tag && params.zeit && /^\d{4}-\d{2}-\d{2}$/.test(params.tag) && withinBookingHorizon(params.tag, lessonType)
+    isDayParam(params.tag) && params.zeit && withinBookingHorizon(params.tag, lessonType)
       ? params.tag
       : null;
   const chosen = chosenDay
@@ -91,14 +96,16 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
   // ist "mehrere auf einmal" dem Zweck der ersten Kennenlern-Lektion fremd.
   const allowsMulti = lessonType.slug === "fahrstunde";
 
+  const slotValue = (slot: Slot) => `${slot.day}T${slot.time}`;
+
+  // Der gewünschte Termin (Link aus einer Mail, ein altes Lesezeichen) ist
+  // nicht mehr zu haben: die Liste darunter sagt das dann auch.
+  const gone = Boolean(params.tag && params.zeit && !chosen) || Boolean(params.termin);
+
   if (allowsMulti && params.termin) {
-    const termine = Array.isArray(params.termin) ? params.termin : [params.termin];
-    const chosen = [...new Set(termine)]
-      .map((value) => {
-        const [day, time] = value.split("T");
-        return slots.find((slot) => slot.day === day && slot.time === time);
-      })
-      .filter((slot): slot is Slot => slot !== undefined);
+    const termine = new Set([params.termin].flat());
+    const chosen = slots.filter((slot) => termine.has(slotValue(slot)));
+    const missing = termine.size - chosen.length;
 
     if (chosen.length > 0) {
       const sorted = [...chosen].sort((a, b) => (a.day + a.time).localeCompare(b.day + b.time));
@@ -112,6 +119,13 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
           />
           <section className="shell band">
             <div className="lane max-w-2xl">
+              {missing > 0 && (
+                <p className="notice notice-warn mb-6">
+                  {missing === 1
+                    ? "Eine der gewählten Zeiten ist nicht mehr frei und nicht dabei."
+                    : `${missing} der gewählten Zeiten sind nicht mehr frei und nicht dabei.`}
+                </p>
+              )}
               <div className="surface bg-paper p-5 md:p-6 mb-6">
                 <ul className="divide-y divide-deep/12">
                   {sorted.map((slot) => (
@@ -136,7 +150,7 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
                 </div>
                 {priced.promotion && <p className="promo-tag mt-3">{priced.promotion.label}</p>}
                 <Link
-                  href={`/buchen?angebot=${lessonType.slug}`}
+                  href={`/buchen?angebot=${lessonType.slug}&auswahl=${sorted.map(slotValue).join(",")}`}
                   className="inline-block text-fine font-bold text-signal-ink underline underline-offset-4 mt-4"
                 >
                   Andere Termine wählen
@@ -146,7 +160,7 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
               <div className="surface bg-paper p-5 md:p-6">
                 <MultiBookingForm
                   slug={lessonType.slug}
-                  termine={sorted.map((slot) => `${slot.day}T${slot.time}`)}
+                  termine={sorted.map(slotValue)}
                 />
               </div>
             </div>
@@ -221,6 +235,10 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
     );
   }
 
+  // Nur Zeiten, die es noch gibt — sonst zählte die Leiste unsichtbare mit.
+  const remembered = new Set(typeof params.auswahl === "string" ? params.auswahl.split(",") : []);
+  const preselected = slots.map(slotValue).filter((value) => remembered.has(value)).slice(0, MAX_TERMINE);
+
   // Zweiter Schritt: freie Termine zur Auswahl.
   return (
     <>
@@ -250,6 +268,16 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
             </Link>
           </div>
 
+          {gone && (slots.length > 0 || full.length > 0) && (
+            <p role="status" className="notice notice-warn mb-6 max-w-[62ch]">
+              {params.termin && [params.termin].flat().length > 1
+                ? "Die gewählten Zeiten sind leider nicht mehr frei. Hier siehst du, was jetzt noch geht."
+                : isCourse && full.length > 0
+                  ? "In diesem Kurs ist leider kein Platz mehr frei. Wähle einen anderen oder setz dich auf die Warteliste."
+                  : "Dieser Termin ist leider nicht mehr frei. Hier siehst du, was jetzt noch geht."}
+            </p>
+          )}
+
           {slots.length === 0 && full.length === 0 ? (
             <div className="surface bg-paper p-6 md:p-7 max-w-xl">
               <p className="font-display text-xl font-bold">Ruf uns an</p>
@@ -267,7 +295,7 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
               </div>
             </div>
           ) : allowsMulti ? (
-            <FahrstundeSlotSelector slots={slots} slug={lessonType.slug} />
+            <FahrstundeSlotSelector slots={slots} slug={lessonType.slug} preselected={preselected} />
           ) : (
             <SlotList
               slots={slots}
@@ -415,7 +443,7 @@ type OfferRow = {
  * Jede Zeile zeigt gleich den nächsten freien Termin — die Seite hält damit
  * schon hier, was die Einleitung verspricht.
  */
-async function ChooseOffer({ unknown }: { unknown?: string } = {}) {
+async function ChooseOffer({ unknown = false }: { unknown?: boolean } = {}) {
   const [types, promotions] = await Promise.all([listLessonTypes(), activePromotions()]);
 
   const rows: OfferRow[] = await Promise.all(
@@ -448,7 +476,7 @@ async function ChooseOffer({ unknown }: { unknown?: string } = {}) {
         <div className="lane">
           {unknown && (
             <p className="notice notice-warn mb-8 max-w-[56ch]">
-              Das Angebot „{unknown}“ gibt es nicht mehr. Hier sind die aktuellen.
+              Dieses Angebot gibt es nicht mehr. Hier sind die aktuellen.
             </p>
           )}
 

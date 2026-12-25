@@ -1,8 +1,10 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useActionState, useEffect, useState } from "react";
 import { useFormStatus } from "react-dom";
 import { createPromotionAction, type PromotionState } from "@/app/team/aktionen/actions";
+
+type Kind = "prozent" | "betrag";
 
 const EMPTY: PromotionState = {};
 
@@ -14,7 +16,17 @@ export function PromotionForm({
   today: string;
 }) {
   const [state, action] = useActionState(createPromotionAction, EMPTY);
-  const [kind, setKind] = useState<"prozent" | "betrag">("prozent");
+  // React leert das Formular nach jedem Absenden auf die Vorgabewerte. Nach
+  // einem Fehler sind das die eingegebenen Werte, damit niemand alles neu
+  // tippen muss.
+  const typed = state.values;
+  const initialKind: Kind = typed?.art === "betrag" ? "betrag" : "prozent";
+  const initialOffer = typed?.angebot || "alle";
+  const [kind, setKind] = useState<Kind>(initialKind);
+
+  // Auch die Beschriftung muss mitziehen: stünde dort „Franken“, während das
+  // Feld auf Prozent zurückfällt, würden aus 20 Franken 20 Prozent.
+  useEffect(() => setKind(state.values?.art === "betrag" ? "betrag" : "prozent"), [state]);
 
   return (
     <form action={action} className="space-y-4">
@@ -38,6 +50,7 @@ export function PromotionForm({
           name="label"
           className="field"
           maxLength={80}
+          defaultValue={typed?.label}
           placeholder="Sommeraktion — 10 Prozent auf Fahrstunden"
           required
         />
@@ -49,12 +62,15 @@ export function PromotionForm({
           <label className="field-label" htmlFor="art">
             Art des Rabatts
           </label>
+          {/* key: ein Auswahlfeld übernimmt einen neuen Vorgabewert nur beim
+              Einsetzen. Dasselbe gilt für das Angebot weiter unten. */}
           <select
+            key={initialKind}
             id="art"
             name="art"
             className="field"
-            value={kind}
-            onChange={(event) => setKind(event.target.value as "prozent" | "betrag")}
+            defaultValue={initialKind}
+            onChange={(event) => setKind(event.target.value as Kind)}
           >
             <option value="prozent">Prozent</option>
             <option value="betrag">Fester Betrag</option>
@@ -73,6 +89,7 @@ export function PromotionForm({
             min="0"
             max={kind === "prozent" ? "100" : undefined}
             className="field nums"
+            defaultValue={typed?.wert}
             required
           />
         </div>
@@ -82,7 +99,7 @@ export function PromotionForm({
         <label className="field-label" htmlFor="angebot">
           Gilt für
         </label>
-        <select id="angebot" name="angebot" className="field" defaultValue="alle">
+        <select key={initialOffer} id="angebot" name="angebot" className="field" defaultValue={initialOffer}>
           <option value="alle">Alle Angebote</option>
           {offers.map((offer) => (
             <option key={offer.id} value={offer.id}>
@@ -97,13 +114,13 @@ export function PromotionForm({
           <label className="field-label" htmlFor="von">
             Von
           </label>
-          <input id="von" name="von" type="date" className="field nums" defaultValue={today} required />
+          <input id="von" name="von" type="date" className="field nums" defaultValue={typed?.von ?? today} required />
         </div>
         <div>
           <label className="field-label" htmlFor="bis">
             Bis und mit
           </label>
-          <input id="bis" name="bis" type="date" className="field nums" required />
+          <input id="bis" name="bis" type="date" className="field nums" defaultValue={typed?.bis} required />
         </div>
       </div>
 

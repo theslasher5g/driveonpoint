@@ -99,7 +99,9 @@ export async function PriceTable({
                     CHF {formatChf(priced.finalRappen)}
                   </p>
                 </div>
-                {lessonType.reducedPriceRappen != null && !onOffer && (
+                {/* Nur, solange sie günstiger ist: eine Aktion kann darunter liegen. */}
+                {lessonType.reducedPriceRappen != null &&
+                  lessonType.reducedPriceRappen < priced.finalRappen && (
                   <p className="nums text-fine text-slate text-right min-w-0">
                     <span className="whitespace-nowrap">CHF {formatChf(lessonType.reducedPriceRappen)}</span>
                     <br />

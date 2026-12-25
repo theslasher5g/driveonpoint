@@ -1,10 +1,10 @@
 "use client";
 
-import Link from "next/link";
 import { useActionState } from "react";
 import { useFormStatus } from "react-dom";
 import { createBookingAction, type BookingState } from "@/app/buchen/actions";
 import { CaptchaField } from "./captcha-field";
+import { FormError, TermsField, TextAreaField, TextField } from "./form-field";
 import { Honeypot } from "./honeypot";
 import { PhoneField } from "./phone-field";
 import { ReviewConsent } from "./review-consent";
@@ -32,13 +32,9 @@ export function BookingForm({
       <input type="hidden" name="zeit" value={time} />
       <Honeypot />
 
-      {state.error && (
-        <p role="alert" className="notice notice-error">
-          {state.error}
-        </p>
-      )}
+      <FormError state={state} />
 
-      <Field
+      <TextField
         name="name"
         label="Vor- und Nachname"
         autoComplete="name"
@@ -46,7 +42,7 @@ export function BookingForm({
         defaultValue={state.values?.name}
         required
       />
-      <Field
+      <TextField
         name="email"
         type="email"
         label="Mailadresse"
@@ -69,53 +65,20 @@ export function BookingForm({
         </p>
       )}
 
-      <div>
-        <label className="field-label" htmlFor="bemerkung">
-          Bemerkung <span className="font-normal text-slate">(freiwillig)</span>
-        </label>
-        <textarea
-          id="bemerkung"
-          name="bemerkung"
-          rows={3}
-          maxLength={500}
-          className="field resize-y"
-          aria-invalid={state.fieldErrors?.bemerkung ? "true" : undefined}
-          placeholder="Zum Beispiel ein abweichender Treffpunkt."
-          defaultValue={state.values?.bemerkung}
-        />
-        {state.fieldErrors?.bemerkung && (
-          <p className="field-hint text-danger">{state.fieldErrors.bemerkung}</p>
-        )}
-      </div>
+      <TextAreaField
+        name="bemerkung"
+        label="Bemerkung"
+        optional
+        rows={3}
+        maxLength={500}
+        placeholder="Zum Beispiel ein abweichender Treffpunkt."
+        error={state.fieldErrors?.bemerkung}
+        defaultValue={state.values?.bemerkung}
+      />
 
       <CaptchaField scope="buchung" refreshOn={state} />
 
-      <div>
-        <label className="flex gap-3 items-start cursor-pointer">
-          <input
-            type="checkbox"
-            name="agb"
-            value="ja"
-            className="mt-1 w-5 h-5 accent-signal shrink-0"
-            defaultChecked={state.values?.agb === "ja"}
-            aria-invalid={state.fieldErrors?.agb ? "true" : undefined}
-          />
-          <span className="text-fine">
-            Ich habe die{" "}
-            <Link href="/agb" className="font-semibold underline underline-offset-4">
-              Bedingungen
-            </Link>{" "}
-            und die{" "}
-            <Link href="/datenschutz" className="font-semibold underline underline-offset-4">
-              Datenschutzerklärung
-            </Link>{" "}
-            gelesen. Meine Angaben werden 30 Tage nach dem Termin gelöscht.
-          </span>
-        </label>
-        {state.fieldErrors?.agb && (
-          <p className="field-hint text-danger">{state.fieldErrors.agb}</p>
-        )}
-      </div>
+      <TermsField error={state.fieldErrors?.agb} checked={state.values?.agb === "ja"} />
 
       <ReviewConsent checked={state.values?.bewertung === "ja"} />
 
@@ -130,54 +93,5 @@ function SubmitButton() {
     <button type="submit" className="btn btn-primary w-full sm:w-auto" disabled={pending}>
       {pending ? "Wird eingetragen …" : "Termin verbindlich buchen"}
     </button>
-  );
-}
-
-function Field({
-  name,
-  label,
-  hint,
-  error,
-  type = "text",
-  required,
-  autoComplete,
-  inputMode,
-  defaultValue,
-}: {
-  name: string;
-  label: string;
-  hint?: string;
-  error?: string;
-  type?: string;
-  required?: boolean;
-  autoComplete?: string;
-  inputMode?: "text" | "email" | "tel";
-  defaultValue?: string;
-}) {
-  const hintId = hint || error ? `${name}-hinweis` : undefined;
-
-  return (
-    <div>
-      <label className="field-label" htmlFor={name}>
-        {label}
-      </label>
-      <input
-        id={name}
-        name={name}
-        type={type}
-        required={required}
-        autoComplete={autoComplete}
-        inputMode={inputMode}
-        defaultValue={defaultValue}
-        className="field"
-        aria-invalid={error ? "true" : undefined}
-        aria-describedby={hintId}
-      />
-      {(hint || error) && (
-        <p id={hintId} className={`field-hint ${error ? "text-danger font-semibold" : ""}`}>
-          {error ?? hint}
-        </p>
-      )}
-    </div>
   );
 }

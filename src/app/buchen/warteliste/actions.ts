@@ -9,8 +9,19 @@ import { sendWaitlistConfirmation } from "@/lib/booking-mail";
 import { redeemSolution } from "@/lib/captcha";
 import { db } from "@/lib/db";
 import { waitlistEntries } from "@/lib/db/schema";
-import { blockIp, blockedUntil, consume } from "@/lib/rate-limit";
+import { admitAttempt, claimMailTo, claimQuota } from "@/lib/form-guard";
+import {
+  isDayParam,
+  isTimeParam,
+  mailAddress,
+  personName,
+  phoneNumber,
+  text,
+} from "@/lib/form-input";
+import { isRecipientRejected } from "@/lib/mail";
+import { rawPhoneFrom } from "@/lib/phone";
 import { clientIp, hashIp } from "@/lib/request";
+import { site } from "@/lib/site";
 import { zurichToInstant } from "@/lib/time";
 import { isSessionFull } from "@/lib/waitlist";
 
@@ -24,26 +35,12 @@ export type WaitlistState = {
 };
 
 const schema = z.object({
-  angebot: z.string().min(1).max(60),
-  tag: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Ungültiges Datum."),
-  zeit: z.string().regex(/^\d{2}:\d{2}$/, "Ungültige Uhrzeit."),
-  name: z
-    .string()
-    .trim()
-    .min(2, "Bitte gib deinen Namen an.")
-    .max(120, "Der Name ist zu lang."),
-  email: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .max(180, "Die Adresse ist zu lang.")
-    .email("Diese Mailadresse stimmt nicht."),
-  telefon: z
-    .string()
-    .trim()
-    .min(6, "Bitte gib eine Telefonnummer an.")
-    .max(30, "Die Nummer ist zu lang.")
-    .regex(/^[0-9+().\s/-]+$/, "Die Nummer enthält unerlaubte Zeichen."),
+  angebot: z.string().regex(/^[\w-]{1,60}$/, "Für dieses Angebot gibt es keine Warteliste."),
+  tag: z.string().refine(isDayParam, "Ungültiges Datum."),
+  zeit: z.string().refine(isTimeParam, "Ungültige Uhrzeit."),
+  name: personName,
+  email: mailAddress,
+  telefon: phoneNumber,
 });
 
 const PERSON_FIELDS = new Set(["name", "email", "telefon"]);
@@ -52,15 +49,26 @@ export async function joinWaitlistAction(
   previous: WaitlistState,
   formData: FormData,
 ): Promise<WaitlistState> {
-  const result = await join(previous, formData);
+  let result: WaitlistState;
+  try {
+    result = await join(previous, formData);
+  } catch (error) {
+    // Etwa die Datenbank kurz weg: das Eingetippte soll stehen bleiben.
+    console.error("Eintrag auf die Warteliste ist fehlgeschlagen:", error);
+    result = {
+      error: `Das hat gerade nicht geklappt, der Fehler liegt bei uns. Versuch es in ein paar Minuten noch einmal oder ruf uns an: ${site.contact.phone}`,
+    };
+  }
   if (result.ok) return result;
 
-  const values: Record<string, string> = {};
-  for (const key of ["name", "email", "telefon"]) {
-    const value = formData.get(key);
-    if (typeof value === "string") values[key] = value.slice(0, 200);
-  }
-  return { ...result, values };
+  return {
+    ...result,
+    values: {
+      name: text(formData, "name").slice(0, 600),
+      email: text(formData, "email").slice(0, 600),
+      telefon: rawPhoneFrom(formData),
+    },
+  };
 }
 
 async function join(
@@ -68,34 +76,16 @@ async function join(
   formData: FormData,
 ): Promise<WaitlistState> {
   const ip = await clientIp();
-
-  if (await blockedUntil(ip)) {
-    return {
-      error:
-        "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut.",
-    };
-  }
-
-  if ((formData.get("website") as string | null)?.length) {
-    await blockIp(ip, 60, "Formularfalle bei der Warteliste ausgelöst");
-    return { error: "Die Anfrage konnte nicht verarbeitet werden." };
-  }
-
-  const verdict = await consume(`warteliste:${ip}`, 5, 3600);
-  if (!verdict.ok) {
-    return {
-      error:
-        "Zu viele Anfragen von dieser Verbindung. Bitte versuche es später.",
-    };
-  }
+  const refused = await admitAttempt("warteliste", ip, formData);
+  if (refused) return { error: refused };
 
   const parsed = schema.safeParse({
-    angebot: formData.get("angebot"),
-    tag: formData.get("tag"),
-    zeit: formData.get("zeit"),
-    name: formData.get("name"),
-    email: formData.get("email"),
-    telefon: formData.get("telefon") ?? "",
+    angebot: text(formData, "angebot"),
+    tag: text(formData, "tag"),
+    zeit: text(formData, "zeit"),
+    name: text(formData, "name"),
+    email: text(formData, "email"),
+    telefon: rawPhoneFrom(formData),
   });
 
   if (!parsed.success) {
@@ -132,6 +122,12 @@ async function join(
     return { bookable: true };
   }
 
+  if (!(await claimQuota("warteliste", ip))) {
+    return {
+      error: `Zu viele Anfragen von dieser Verbindung. Bitte versuche es später oder ruf uns an: ${site.contact.phone}`,
+    };
+  }
+
   const startsAt = zurichToInstant(input.tag, input.zeit);
   const [existing] = await db
     .select({ id: waitlistEntries.id })
@@ -159,21 +155,33 @@ async function join(
     token,
   });
 
-  try {
-    await sendWaitlistConfirmation({
-      to: input.email,
-      name: input.name,
-      lessonName: lessonType.name,
-      day: input.tag,
-      time: input.zeit,
-      removeToken: token,
-    });
-  } catch (error) {
-    // Der Eintrag steht; die Mail ist nur die Bestätigung dazu.
-    console.error(
-      "Wartelisten-Bestätigung konnte nicht versendet werden:",
-      error,
-    );
+  // Hat diese Adresse gerade schon mehrere automatische Mails bekommen, fällt
+  // die Bestätigung weg; der Eintrag steht, und die Mail bei einem freien
+  // Platz enthält den Link zum Austragen ebenso.
+  if (await claimMailTo(input.email, "bestaetigung")) {
+    try {
+      await sendWaitlistConfirmation({
+        to: input.email,
+        name: input.name,
+        lessonName: lessonType.name,
+        day: input.tag,
+        time: input.zeit,
+        removeToken: token,
+      });
+    } catch (error) {
+      // Der Eintrag steht; die Mail ist nur die Bestätigung dazu.
+      console.error("Wartelisten-Bestätigung konnte nicht versendet werden:", error);
+      // Ausser die Adresse gibt es nicht: dann käme auch "Platz frei" nie an.
+      if (isRecipientRejected(error)) {
+        await db.delete(waitlistEntries).where(eq(waitlistEntries.token, token));
+        return {
+          error: "Bitte prüfe die markierten Felder.",
+          fieldErrors: {
+            email: "An diese Adresse lässt sich keine Mail zustellen. Hast du dich vertippt?",
+          },
+        };
+      }
+    }
   }
 
   await record(

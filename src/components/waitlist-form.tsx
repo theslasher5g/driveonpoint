@@ -8,6 +8,7 @@ import {
   type WaitlistState,
 } from "@/app/buchen/warteliste/actions";
 import { CaptchaField } from "./captcha-field";
+import { FormError, TextField } from "./form-field";
 import { Honeypot } from "./honeypot";
 import { PhoneField } from "./phone-field";
 
@@ -30,7 +31,7 @@ export function WaitlistForm({
         <h2 className="text-lg font-bold">Du stehst auf der Warteliste</h2>
         <p className="text-slate mt-2">
           Wird ein Platz frei, bekommst du sofort eine Mail. Wer dann zuerst
-          bucht, hat den Platz. Eine Bestätigung liegt in deinem Postfach.
+          bucht, hat den Platz. Eine Bestätigung geht an deine Mailadresse.
         </p>
       </div>
     );
@@ -62,57 +63,27 @@ export function WaitlistForm({
       <input type="hidden" name="zeit" value={time} />
       <Honeypot />
 
-      {state.error && (
-        <p role="alert" className="notice notice-error">
-          {state.error}
-        </p>
-      )}
+      <FormError state={state} />
 
-      <div>
-        <label className="field-label" htmlFor="name">
-          Vor- und Nachname
-        </label>
-        <input
-          id="name"
-          name="name"
-          className="field"
-          autoComplete="name"
-          required
-          aria-invalid={state.fieldErrors?.name ? "true" : undefined}
-          defaultValue={state.values?.name}
-        />
-        {state.fieldErrors?.name && (
-          <p className="field-hint text-danger font-semibold">
-            {state.fieldErrors.name}
-          </p>
-        )}
-      </div>
-
-      <div>
-        <label className="field-label" htmlFor="email">
-          Mailadresse
-        </label>
-        <input
-          id="email"
-          name="email"
-          type="email"
-          inputMode="email"
-          className="field"
-          autoComplete="email"
-          required
-          aria-invalid={state.fieldErrors?.email ? "true" : undefined}
-          defaultValue={state.values?.email}
-        />
-        <p className="field-hint">
-          Hierhin schicken wir die Nachricht, sobald ein Platz frei ist.
-        </p>
-        {state.fieldErrors?.email && (
-          <p className="field-hint text-danger font-semibold">
-            {state.fieldErrors.email}
-          </p>
-        )}
-      </div>
-
+      <TextField
+        name="name"
+        label="Vor- und Nachname"
+        autoComplete="name"
+        error={state.fieldErrors?.name}
+        defaultValue={state.values?.name}
+        required
+      />
+      <TextField
+        name="email"
+        type="email"
+        label="Mailadresse"
+        hint="Hierhin schicken wir die Nachricht, sobald ein Platz frei ist."
+        autoComplete="email"
+        inputMode="email"
+        error={state.fieldErrors?.email}
+        defaultValue={state.values?.email}
+        required
+      />
       <PhoneField
         error={state.fieldErrors?.telefon}
         defaultValue={state.values?.telefon}

@@ -1,7 +1,6 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { z } from "zod";
 import { record } from "@/lib/audit";
 import {
@@ -19,10 +18,23 @@ import { redeemSolution } from "@/lib/captcha";
 import { db } from "@/lib/db";
 import { bookings } from "@/lib/db/schema";
 import { env } from "@/lib/env";
-import { blockIp, blockedUntil, consume, hit } from "@/lib/rate-limit";
-import { clientIp, hashIp } from "@/lib/request";
+import { admitAttempt, claimMailTo, claimQuota, reportLimited } from "@/lib/form-guard";
+import {
+  BAD_CHARACTERS,
+  isDayParam,
+  isTimeParam,
+  mailAddress,
+  personName,
+  phoneNumber,
+  text,
+  withoutControls,
+} from "@/lib/form-input";
+import { isRecipientRejected } from "@/lib/mail";
+import { rawPhoneFrom } from "@/lib/phone";
+import { clientIp } from "@/lib/request";
 import { site } from "@/lib/site";
 import { daysBetween, minutesSinceMidnight } from "@/lib/time";
+import { enforceHoldLimit, holdLimitBefore, MAX_TERMINE, pendingWith } from "./holds";
 
 export type BookingState = {
   error?: string;
@@ -38,10 +50,10 @@ export type BookingState = {
  */
 function echoValues(formData: FormData): Record<string, string> {
   const values: Record<string, string> = {};
-  for (const key of ["name", "email", "telefon", "bemerkung", "agb", "bewertung"]) {
-    const value = formData.get(key);
-    if (typeof value === "string") values[key] = value.slice(0, 600);
+  for (const key of ["name", "email", "bemerkung", "agb", "bewertung"]) {
+    values[key] = text(formData, key).slice(0, 600);
   }
+  values.telefon = rawPhoneFrom(formData);
   return values;
 }
 
@@ -50,14 +62,35 @@ export async function createBookingAction(
   previous: BookingState,
   formData: FormData,
 ): Promise<BookingState> {
-  return { ...(await bookSingle(previous, formData)), values: echoValues(formData) };
+  return answer(() => bookSingle(previous, formData), formData);
 }
 
 export async function createMultiBookingAction(
   previous: BookingState,
   formData: FormData,
 ): Promise<BookingState> {
-  return { ...(await bookSeveral(previous, formData)), values: echoValues(formData) };
+  return answer(() => bookSeveral(previous, formData), formData);
+}
+
+/**
+ * Ist die Datenbank kurz weg, bleibt das Formular mit allem Eingetippten
+ * stehen, statt dass die Fehlerseite es ersetzt.
+ */
+async function answer(
+  book: () => Promise<BookingState>,
+  formData: FormData,
+): Promise<BookingState> {
+  try {
+    return { ...(await book()), values: echoValues(formData) };
+  } catch (error) {
+    // Die Weiterleitung nach einer geglückten Buchung ist kein Fehler.
+    unstable_rethrow(error);
+    console.error("Buchung ist fehlgeschlagen:", error);
+    return {
+      error: `Das hat gerade nicht geklappt, der Fehler liegt bei uns. Versuch es in ein paar Minuten noch einmal oder ruf uns an: ${site.contact.phone}`,
+      values: echoValues(formData),
+    };
+  }
 }
 
 /** Die Felder, die das Formular sichtbar markieren kann. */
@@ -105,39 +138,46 @@ const CAPTCHA_FAILED =
  * Parametern, sodass Inhalte nie als Befehl gelesen werden können.
  */
 const personFields = {
-  name: z.string().trim().min(2, "Bitte gib deinen Namen an.").max(120, "Der Name ist zu lang."),
-  email: z
+  name: personName,
+  email: mailAddress,
+  telefon: phoneNumber,
+  bemerkung: z
     .string()
     .trim()
-    .toLowerCase()
-    .max(180, "Die Adresse ist zu lang.")
-    .email("Diese Mailadresse stimmt nicht."),
-  telefon: z
-    .string()
-    .trim()
-    .min(6, "Bitte gib eine Telefonnummer an.")
-    .max(30, "Die Nummer ist zu lang.")
-    .regex(/^[0-9+().\s/-]+$/, "Die Nummer enthält unerlaubte Zeichen."),
-  bemerkung: z.string().trim().max(500, "Die Bemerkung ist zu lang.").optional(),
+    .max(500, "Die Bemerkung ist zu lang.")
+    .refine(withoutControls, BAD_CHARACTERS),
   agb: z.literal("ja", { errorMap: () => ({ message: "Bitte bestätige die Bedingungen." }) }),
 };
 
+/** Die Angaben zur Person, wie sie beide Formulare abschicken. */
+function personInput(formData: FormData) {
+  return {
+    name: text(formData, "name"),
+    email: text(formData, "email"),
+    telefon: rawPhoneFrom(formData),
+    bemerkung: text(formData, "bemerkung"),
+    agb: text(formData, "agb"),
+  };
+}
+
+const offerSlug = z.string().regex(/^[\w-]{1,60}$/, "Dieses Angebot gibt es nicht mehr.");
+
 const schema = z.object({
-  angebot: z.string().min(1).max(60),
-  tag: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Ungültiges Datum."),
-  zeit: z.string().regex(/^\d{2}:\d{2}$/, "Ungültige Uhrzeit."),
+  angebot: offerSlug,
+  tag: z.string().refine(isDayParam, "Ungültiges Datum."),
+  zeit: z.string().refine(isTimeParam, "Ungültige Uhrzeit."),
   ...personFields,
 });
 
-/** Höchstens so viele Fahrstunden auf einmal — genug für "heute 8, 9 und
- * 10 Uhr" oder verteilt auf mehrere Tage, ohne dass sich das Limit für
- * Buchungen je Stunde und IP durch wenige, sehr grosse Anfragen umgehen liesse. */
-const MAX_TERMINE = 6;
-
 const multiSchema = z.object({
-  angebot: z.string().min(1).max(60),
+  angebot: offerSlug,
   termine: z
-    .array(z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, "Ungültiger Termin."))
+    .array(
+      z.string().refine((value) => {
+        const [day, time, rest] = value.split("T");
+        return isDayParam(day) && isTimeParam(time) && rest === undefined;
+      }, "Ungültiger Termin."),
+    )
     .min(1, "Bitte wähle mindestens einen Termin.")
     .max(MAX_TERMINE, `Bitte wähle höchstens ${MAX_TERMINE} Termine auf einmal.`),
   ...personFields,
@@ -148,34 +188,14 @@ async function bookSingle(
   formData: FormData,
 ): Promise<BookingState> {
   const ip = await clientIp();
-
-  if (await blockedUntil(ip)) {
-    return { error: "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut." };
-  }
-
-  // Unsichtbares Feld. Menschen füllen es nicht aus, einfache Skripte schon.
-  if ((formData.get("website") as string | null)?.length) {
-    await blockIp(ip, 60, "Formularfalle bei Buchung ausgelöst");
-    return { error: "Die Anfrage konnte nicht verarbeitet werden." };
-  }
-
-  const verdict = await consume(`buchung:${ip}`, 5, 3600);
-  if (!verdict.ok) {
-    await record("buchung.begrenzt", { label: "System" }, { adresse: hashIp(ip) });
-    return {
-      error: "Zu viele Buchungen von dieser Verbindung. Bitte versuche es in einer Stunde.",
-    };
-  }
+  const refused = await admitAttempt("buchung", ip, formData);
+  if (refused) return { error: refused };
 
   const parsed = schema.safeParse({
-    angebot: formData.get("angebot"),
-    tag: formData.get("tag"),
-    zeit: formData.get("zeit"),
-    name: formData.get("name"),
-    email: formData.get("email"),
-    telefon: formData.get("telefon"),
-    bemerkung: formData.get("bemerkung") || undefined,
-    agb: formData.get("agb"),
+    angebot: text(formData, "angebot"),
+    tag: text(formData, "tag"),
+    zeit: text(formData, "zeit"),
+    ...personInput(formData),
   });
 
   if (!parsed.success) return validationError(parsed.error.issues);
@@ -203,6 +223,10 @@ async function bookSingle(
     return { error: "Dieser Termin ist nicht mehr frei. Bitte wähle einen anderen." };
   }
 
+  const isCourse = lessonType.capacity > 1;
+  const limited = await claimHold({ ip, email: input.email, isCourse, count: 1 });
+  if (limited) return limited;
+
   const priced = applyPromotions(lessonType, await activePromotions());
   const confirmation = pendingConfirmation();
 
@@ -221,7 +245,7 @@ async function bookSingle(
       customerName: input.name,
       customerEmail: input.email,
       customerPhone: input.telefon,
-      customerNote: input.bemerkung,
+      customerNote: input.bemerkung || undefined,
       priceRappen: priced.finalRappen,
       promotionLabel: priced.promotion?.label ?? null,
       retentionDays: env.retentionDays,
@@ -235,13 +259,16 @@ async function bookSingle(
     return { error: result.error };
   }
 
+  const excess = await releaseExcess(ip, input.email, isCourse, confirmation.token);
+  if (excess) return excess;
+
   await record(
     "buchung.erstellt",
     { label: "Website" },
     { referenz: result.reference, angebot: lessonType.slug },
   );
 
-  const mailError = await requestConfirmation({
+  const failure = await requestConfirmation({
     to: input.email,
     name: input.name,
     token: confirmation.token,
@@ -255,9 +282,55 @@ async function bookSingle(
       },
     ],
   });
-  if (mailError) return { error: mailError };
+  if (failure) return failure;
 
   redirect("/buchen/reserviert");
+}
+
+/**
+ * Beansprucht alle Kontingente, bevor ein Termin angelegt wird: Termine pro
+ * Anschluss, offene Anfragen, Mails an diese Adresse. Nachträglich gezählt
+ * kämen gleichzeitige Anfragen gemeinsam weit über jede Grenze.
+ */
+async function claimHold(request: {
+  ip: string;
+  email: string;
+  isCourse: boolean;
+  count: number;
+}): Promise<BookingState | null> {
+  const { ip, email, isCourse, count } = request;
+
+  const limit = await holdLimitBefore(email, isCourse, count);
+  if (limit) {
+    if (limit.overall) await reportLimited("buchung", ip, { grund: "zu viele unbestätigte" });
+    return { error: limit.error };
+  }
+
+  if (!(await claimQuota("buchung", ip, count))) {
+    return {
+      error: `Zu viele Buchungen von dieser Verbindung. Bitte versuche es in einer Stunde oder ruf uns an: ${site.contact.phone}`,
+    };
+  }
+
+  // Ohne Mail lässt sich nichts bestätigen — dann den Platz auch nicht halten.
+  if (!(await claimMailTo(email, "buchung"))) {
+    return {
+      error: `Für diese Mailadresse gab es heute schon mehrere Buchungen. Bitte versuche es später oder ruf uns an, dann tragen wir dich direkt ein: ${site.contact.phone}`,
+    };
+  }
+  return null;
+}
+
+async function releaseExcess(
+  ip: string,
+  email: string,
+  isCourse: boolean,
+  confirmToken: string,
+): Promise<BookingState | null> {
+  const limit = await enforceHoldLimit(email, isCourse, confirmToken);
+  if (!limit) return null;
+  if (limit.overall) await reportLimited("buchung", ip, { grund: "zu viele unbestätigte" });
+  return { error: limit.error };
 }
 
 /** Token und Frist für eine neue Online-Buchung, die noch bestätigt werden muss. */
@@ -280,7 +353,7 @@ async function requestConfirmation(details: {
   token: string;
   lessonName: string;
   appointments: ({ day: string; time: string } & CourseParts)[];
-}): Promise<string | null> {
+}): Promise<BookingState | null> {
   try {
     await sendConfirmationRequest({
       to: details.to,
@@ -293,10 +366,19 @@ async function requestConfirmation(details: {
     return null;
   } catch (error) {
     console.error("Bitte um Bestätigung konnte nicht versendet werden:", error);
-    await db
-      .delete(bookings)
-      .where(and(eq(bookings.confirmToken, details.token), eq(bookings.status, "angefragt")));
-    return `Wir konnten dir gerade keine Mail schicken. Bitte versuche es in ein paar Minuten noch einmal oder ruf uns an: ${site.contact.phone}`;
+    await db.delete(bookings).where(pendingWith(details.token));
+    // Ein Tippfehler in der Adresse: später noch einmal hilft da nicht.
+    if (isRecipientRejected(error)) {
+      return {
+        error: "Bitte prüfe die markierten Felder.",
+        fieldErrors: {
+          email: "An diese Adresse lässt sich keine Mail zustellen. Hast du dich vertippt?",
+        },
+      };
+    }
+    return {
+      error: `Wir konnten dir gerade keine Mail schicken. Bitte versuche es in ein paar Minuten noch einmal oder ruf uns an: ${site.contact.phone}`,
+    };
   }
 }
 
@@ -314,32 +396,13 @@ async function bookSeveral(
   formData: FormData,
 ): Promise<BookingState> {
   const ip = await clientIp();
-
-  if (await blockedUntil(ip)) {
-    return { error: "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut." };
-  }
-
-  if ((formData.get("website") as string | null)?.length) {
-    await blockIp(ip, 60, "Formularfalle bei Buchung ausgelöst");
-    return { error: "Die Anfrage konnte nicht verarbeitet werden." };
-  }
-
-  const verdict = await consume(`buchung:${ip}`, 5, 3600);
-  if (!verdict.ok) {
-    await record("buchung.begrenzt", { label: "System" }, { adresse: hashIp(ip) });
-    return {
-      error: "Zu viele Buchungen von dieser Verbindung. Bitte versuche es in einer Stunde.",
-    };
-  }
+  const refused = await admitAttempt("buchung", ip, formData);
+  if (refused) return { error: refused };
 
   const parsed = multiSchema.safeParse({
-    angebot: formData.get("angebot"),
+    angebot: text(formData, "angebot"),
     termine: formData.getAll("termin"),
-    name: formData.get("name"),
-    email: formData.get("email"),
-    telefon: formData.get("telefon"),
-    bemerkung: formData.get("bemerkung") || undefined,
-    agb: formData.get("agb"),
+    ...personInput(formData),
   });
 
   if (!parsed.success) return validationError(parsed.error.issues);
@@ -387,6 +450,16 @@ async function bookSeveral(
   const span = daysBetween(fromDay, days[days.length - 1]) + 1;
 
   const slots = await findSlots({ lessonType, fromDay, days: span });
+
+  // Nur was jetzt noch frei ist, zählt fürs Kontingent.
+  const available = requested.filter(({ day, time }) =>
+    slots.some((entry) => entry.day === day && entry.time === time),
+  ).length;
+  if (available > 0) {
+    const limited = await claimHold({ ip, email: input.email, isCourse: false, count: available });
+    if (limited) return limited;
+  }
+
   const priced = applyPromotions(lessonType, await activePromotions());
 
   const booked: { day: string; time: string; reference: string; cancelToken: string }[] = [];
@@ -416,7 +489,7 @@ async function bookSeveral(
       customerName: input.name,
       customerEmail: input.email,
       customerPhone: input.telefon,
-      customerNote: input.bemerkung,
+      customerNote: input.bemerkung || undefined,
       priceRappen: priced.finalRappen,
       promotionLabel: priced.promotion?.label ?? null,
       retentionDays: env.retentionDays,
@@ -442,11 +515,8 @@ async function bookSeveral(
     };
   }
 
-  // Jeder zusätzlich gebuchte Termin zählt fürs Stundenlimit — sonst liesse
-  // sich die Begrenzung über wenige, aber sehr grosse Buchungen umgehen.
-  for (let extra = 1; extra < booked.length; extra += 1) {
-    await hit(`buchung:${ip}`);
-  }
+  const excess = await releaseExcess(ip, input.email, false, confirmation.token);
+  if (excess) return excess;
 
   await record(
     "buchung.erstellt",
@@ -454,14 +524,14 @@ async function bookSeveral(
     { referenzen: booked.map((entry) => entry.reference).join(", "), angebot: lessonType.slug },
   );
 
-  const mailError = await requestConfirmation({
+  const failure = await requestConfirmation({
     to: input.email,
     name: input.name,
     token: confirmation.token,
     lessonName: lessonType.name,
     appointments: booked.map(({ day, time }) => ({ day, time })),
   });
-  if (mailError) return { error: mailError };
+  if (failure) return failure;
 
   const params = new URLSearchParams({ anzahl: String(booked.length) });
   if (failedCount > 0) params.set("fehlgeschlagen", String(failedCount));

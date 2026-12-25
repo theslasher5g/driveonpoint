@@ -8,6 +8,7 @@ import {
   lessonTypeBySlug,
   withinBookingHorizon,
 } from "@/lib/booking";
+import { isDayParam, isTimeParam, slugParam } from "@/lib/form-input";
 import { formatDayLong } from "@/lib/time";
 import { isSessionFull } from "@/lib/waitlist";
 
@@ -18,7 +19,7 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
-type Params = Promise<{ angebot?: string; tag?: string; zeit?: string }>;
+type Params = Promise<Record<"angebot" | "tag" | "zeit", string | string[] | undefined>>;
 
 export default async function WartelistePage({
   searchParams,
@@ -26,17 +27,12 @@ export default async function WartelistePage({
   searchParams: Params;
 }) {
   const { angebot, tag, zeit } = await searchParams;
-  if (
-    !angebot ||
-    !tag ||
-    !zeit ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(tag) ||
-    !/^\d{2}:\d{2}$/.test(zeit)
-  ) {
+  const slug = slugParam(angebot);
+  if (!slug || !isDayParam(tag) || !isTimeParam(zeit)) {
     redirect("/buchen");
   }
 
-  const lessonType = await lessonTypeBySlug(angebot);
+  const lessonType = await lessonTypeBySlug(slug);
   if (!lessonType || !lessonType.active || lessonType.capacity <= 1)
     redirect("/buchen");
   const back = `/buchen?angebot=${lessonType.slug}`;

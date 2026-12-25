@@ -10,6 +10,10 @@ const EMPTY: PriceState = {};
 
 export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
   const [state, action] = useActionState(updateLessonTypeAction, EMPTY);
+  // React leert das Formular nach jedem Absenden auf die Vorgabewerte. Nach
+  // einem Fehler sind das die eingegebenen, sonst die gespeicherten Werte.
+  const typed = state.values;
+  const bookable = typed?.aktiv ?? (lessonType.active ? "ja" : "nein");
 
   return (
     <form action={action} className="surface bg-paper">
@@ -62,7 +66,7 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               id={`${lessonType.id}-name`}
               name="name"
               label="Name"
-              defaultValue={lessonType.name}
+              defaultValue={typed?.name ?? lessonType.name}
               required
             />
             <Text
@@ -70,14 +74,14 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               name="beschreibung"
               label="Kurzbeschreibung"
               hint="Steht in der Preisliste unter dem Namen."
-              defaultValue={lessonType.shortDescription}
+              defaultValue={typed?.beschreibung ?? lessonType.shortDescription}
             />
             <Num
               id={`${lessonType.id}-preis`}
               name="preis"
               label="Preis in Franken"
               step="0.05"
-              defaultValue={formatPrice(lessonType.priceRappen)}
+              defaultValue={typed?.preis ?? formatPrice(lessonType.priceRappen)}
               required
             />
             <Num
@@ -85,7 +89,7 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               name="dauer"
               label="Dauer in Minuten"
               step="5"
-              defaultValue={String(lessonType.durationMinutes)}
+              defaultValue={typed?.dauer ?? String(lessonType.durationMinutes)}
               required
             />
             <Num
@@ -94,7 +98,7 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               label="Pause danach in Minuten"
               hint="Zeit für die Fahrt zum nächsten Treffpunkt."
               step="5"
-              defaultValue={String(lessonType.bufferMinutes)}
+              defaultValue={typed?.pause ?? String(lessonType.bufferMinutes)}
               required
             />
             <Num
@@ -103,7 +107,7 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               label="Plätze pro Termin"
               hint="1 für Fahrstunden, mehr für Kurse."
               step="1"
-              defaultValue={String(lessonType.capacity)}
+              defaultValue={typed?.plaetze ?? String(lessonType.capacity)}
               required
             />
             <Num
@@ -112,18 +116,23 @@ export function LessonTypeEditor({ lessonType }: { lessonType: LessonType }) {
               label="Vorlauf in Stunden"
               hint="So kurzfristig darf frühestens gebucht werden."
               step="1"
-              defaultValue={String(lessonType.leadTimeHours)}
+              defaultValue={typed?.vorlauf ?? String(lessonType.leadTimeHours)}
               required
             />
             <div>
               <label className="field-label" htmlFor={`aktiv-${lessonType.id}`}>
                 Online buchbar
               </label>
+              {/* key: ein Auswahlfeld übernimmt einen neuen Vorgabewert nur
+                  beim Einsetzen. Sonst spränge es nach dem Speichern auf die
+                  alte Auswahl zurück, und das nächste Speichern machte ein
+                  ausgeblendetes Angebot unbemerkt wieder buchbar. */}
               <select
+                key={bookable}
                 id={`aktiv-${lessonType.id}`}
                 name="aktiv"
                 className="field"
-                defaultValue={lessonType.active ? "ja" : "nein"}
+                defaultValue={bookable}
               >
                 <option value="ja">Ja, auf der Website anbieten</option>
                 <option value="nein">Nein, ausblenden</option>

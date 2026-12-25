@@ -1,9 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
+import { SubmitButton } from "@/components/submit-button";
+import { TokenPageError } from "@/components/token-page-error";
 import { CONFIRM_WINDOW_MINUTES } from "@/lib/booking";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
+import { isLinkToken } from "@/lib/form-input";
 import { site } from "@/lib/site";
 import { formatDayLong, zurichDay, zurichTime } from "@/lib/time";
 import { confirmBookingAction } from "./actions";
@@ -16,6 +19,7 @@ export const metadata: Metadata = {
 };
 
 type Params = Promise<{ token: string }>;
+type Search = Promise<{ fehler?: string | string[] }>;
 
 /**
  * Ziel des Links aus der Mail. Bestätigt wird erst mit dem Knopf, nicht
@@ -23,15 +27,23 @@ type Params = Promise<{ token: string }>;
  * rufen Links in eingehenden Mails selbständig auf — ein blosser Aufruf
  * würde so jeden Termin bestätigen, auch einen mit fremder Mailadresse.
  */
-export default async function BestaetigenPage({ params }: { params: Params }) {
+export default async function BestaetigenPage({
+  params,
+  searchParams,
+}: {
+  params: Params;
+  searchParams: Search;
+}) {
   const { token } = await params;
+  const { fehler } = await searchParams;
 
   const rows =
-    token.length >= 20 && token.length <= 100
+    isLinkToken(token)
       ? await db
           .select({
             reference: bookings.reference,
             startsAt: bookings.startsAt,
+            secondStartsAt: bookings.secondStartsAt,
             status: bookings.status,
             confirmExpiresAt: bookings.confirmExpiresAt,
             lessonName: lessonTypes.name,
@@ -76,7 +88,7 @@ export default async function BestaetigenPage({ params }: { params: Params }) {
           {confirmed.map((row) => (
             <li key={row.reference} className="surface bg-paper px-5 py-3">
               <span className="nums">
-                {formatDayLong(zurichDay(row.startsAt))}, {zurichTime(row.startsAt)} Uhr
+                {whenText(row)}
               </span>
               <span className="nums text-fine text-slate"> · {row.reference}</span>
             </li>
@@ -112,12 +124,13 @@ export default async function BestaetigenPage({ params }: { params: Params }) {
 
   return (
     <Shell title={several ? "Termine bestätigen" : "Termin bestätigen"}>
+      <TokenPageError code={fehler} />
       <div className="surface bg-paper p-5 md:p-6 max-w-xl">
         <p className="font-bold text-lg">{pending[0].lessonName ?? "Termin"}</p>
         <ul className="mt-1 space-y-0.5">
           {pending.map((row) => (
             <li key={row.reference} className="nums text-slate">
-              {formatDayLong(zurichDay(row.startsAt))}, {zurichTime(row.startsAt)} Uhr
+              {whenText(row)}
             </li>
           ))}
         </ul>
@@ -130,12 +143,20 @@ export default async function BestaetigenPage({ params }: { params: Params }) {
 
       <form action={confirmBookingAction} className="mt-7">
         <input type="hidden" name="token" value={token} />
-        <button type="submit" className="btn btn-primary">
+        <SubmitButton pendingLabel="Wird gebucht …">
           {several ? "Termine verbindlich buchen" : "Termin verbindlich buchen"}
-        </button>
+        </SubmitButton>
       </form>
     </Shell>
   );
+}
+
+/** "Montag, …, 18:00 Uhr", bei Kursen über zwei Tage mit dem 2. Kurstag. */
+function whenText(row: { startsAt: Date; secondStartsAt: Date | null }): string {
+  return [row.startsAt, row.secondStartsAt]
+    .filter((date): date is Date => date !== null)
+    .map((date) => `${formatDayLong(zurichDay(date))}, ${zurichTime(date)} Uhr`)
+    .join(" und ");
 }
 
 function Shell({ title, children }: { title: string; children: React.ReactNode }) {

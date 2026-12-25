@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { site } from "@/lib/site";
 
 type Challenge = {
   challenge: string;
@@ -85,27 +86,35 @@ export function CaptchaField({
   }, [refreshOn, solve]);
 
   return (
-    <div className="bg-concrete border border-deep/15 rounded-[var(--radius-control)] px-4 py-3.5 flex items-center gap-3">
-      <input type="hidden" name="captcha" value={payload} />
-      <Indicator state={state} />
-      <p className="text-fine" aria-live="polite">
-        {state === "fertig" && "Sicherheitsprüfung bestanden."}
-        {state === "rechnet" && "Sicherheitsprüfung läuft …"}
-        {state === "bereit" && "Sicherheitsprüfung wird vorbereitet …"}
-        {state === "fehler" && (
-          <>
-            Die Prüfung ist fehlgeschlagen.{" "}
-            <button
-              type="button"
-              onClick={() => void solve()}
-              className="font-bold text-signal-ink underline underline-offset-4"
-            >
-              Erneut versuchen
-            </button>
-          </>
-        )}
-      </p>
-    </div>
+    <>
+      <noscript>
+        <p className="notice notice-warn mb-3">
+          Dieses Formular braucht JavaScript, und das ist in deinem Browser ausgeschaltet. Ruf uns
+          an: {site.contact.phone}
+        </p>
+      </noscript>
+      <div className="bg-concrete border border-deep/15 rounded-[var(--radius-control)] px-4 py-3.5 flex items-center gap-3">
+        <input type="hidden" name="captcha" value={payload} />
+        <Indicator state={state} />
+        <p className="text-fine" aria-live="polite">
+          {state === "fertig" && "Sicherheitsprüfung bestanden."}
+          {state === "rechnet" && "Sicherheitsprüfung läuft …"}
+          {state === "bereit" && "Sicherheitsprüfung wird vorbereitet …"}
+          {state === "fehler" && (
+            <>
+              Die Prüfung ist fehlgeschlagen.{" "}
+              <button
+                type="button"
+                onClick={() => void solve()}
+                className="font-bold text-signal-ink underline underline-offset-4"
+              >
+                Erneut versuchen
+              </button>
+            </>
+          )}
+        </p>
+      </div>
+    </>
   );
 }
 

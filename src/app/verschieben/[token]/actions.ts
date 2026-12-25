@@ -8,6 +8,7 @@ import { sendRescheduleConfirmation, sendRescheduleNotification } from "@/lib/bo
 import { db } from "@/lib/db";
 import { staff } from "@/lib/db/schema";
 import { env } from "@/lib/env";
+import { isDayParam, isTimeParam, isLinkToken } from "@/lib/form-input";
 import { consume } from "@/lib/rate-limit";
 import { clientIp, hashIp } from "@/lib/request";
 import { bookingForToken, movableSlots, stillMovable } from "@/lib/self-reschedule";
@@ -22,9 +23,10 @@ export async function selfRescheduleAction(
   const token = String(formData.get("token") ?? "");
   const tag = String(formData.get("tag") ?? "");
   const zeit = String(formData.get("zeit") ?? "");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(tag) || !/^\d{2}:\d{2}$/.test(zeit)) {
+  if (!isDayParam(tag) || !isTimeParam(zeit)) {
     return { error: "Bitte wähle eine Zeit aus der Liste." };
   }
+  if (!isLinkToken(token)) return { error: "Dieser Termin lässt sich nicht mehr verschieben." };
 
   const ip = await clientIp();
   const verdict = await consume(`verschieben:${ip}`, 20, 3600);
@@ -52,13 +54,14 @@ export async function selfRescheduleAction(
     second: slot.second,
     retentionDays: env.retentionDays,
     movedBy: "kundschaft",
+    expectedStartsAt: booking.startsAt,
   });
   if ("error" in moved) return { error: moved.error };
 
   // Kurs: beim alten Termin ist ein Platz frei, beim neuen steht die Person
   // nicht mehr auf der Warteliste.
-  await notifyWaitlist(booking.lessonType.id, booking.startsAt);
-  await removeFromWaitlist(booking.lessonType.id, slot.startsAt, booking.customerEmail);
+  await notifyWaitlist(booking.lessonType.id, booking.startsAt, true);
+  await removeFromWaitlist(booking.lessonType.id, slot.startsAt, booking.customerEmail, booking.customerPhone);
 
   await record("buchung.selbst-verschoben", { label: "Kundschaft" }, {
     referenz: booking.reference,

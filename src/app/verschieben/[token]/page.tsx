@@ -1,8 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { eq } from "drizzle-orm";
 import { SecondDayLine } from "@/components/second-day";
 import { SelfRescheduleForm } from "@/components/self-reschedule-form";
 import type { Slot } from "@/lib/booking";
+import { db } from "@/lib/db";
+import { bookings } from "@/lib/db/schema";
+import { isLinkToken } from "@/lib/form-input";
 import { bookingForToken, movableSlots, stillMovable } from "@/lib/self-reschedule";
 import { site } from "@/lib/site";
 import { formatDayLong, zurichDay, zurichTime } from "@/lib/time";
@@ -26,7 +30,7 @@ export default async function VerschiebenPage({
 }) {
   const { token } = await params;
   const query = await searchParams;
-  const booking = await bookingForToken(token);
+  const booking = isLinkToken(token) ? await bookingForToken(token) : null;
 
   if (!booking || booking.status === "abgesagt") {
     return (
@@ -55,7 +59,8 @@ export default async function VerschiebenPage({
     </div>
   );
 
-  if (query.verschoben) {
+  // Nur nach einem wirklich verschobenen Termin, nicht schon wegen der Adresse.
+  if (query.verschoben && (await movedByCustomer(booking.id))) {
     return (
       <Shell title="Dein Termin ist verschoben">
         {current}
@@ -154,6 +159,15 @@ export default async function VerschiebenPage({
       </p>
     </Shell>
   );
+}
+
+async function movedByCustomer(bookingId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ movedBy: bookings.movedBy })
+    .from(bookings)
+    .where(eq(bookings.id, bookingId))
+    .limit(1);
+  return row?.movedBy === "kundschaft";
 }
 
 function SlotList({ slots, token, isCourse }: { slots: Slot[]; token: string; isCourse: boolean }) {

@@ -1,9 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { and, eq, gt } from "drizzle-orm";
+import { SubmitButton } from "@/components/submit-button";
+import { TokenPageError } from "@/components/token-page-error";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { cancellationIsChargeable } from "@/lib/booking";
+import { isLinkToken } from "@/lib/form-input";
 import { stillMovable } from "@/lib/self-reschedule";
 import { site } from "@/lib/site";
 import { formatDayLong, zurichDay, zurichTime } from "@/lib/time";
@@ -17,24 +20,18 @@ export const metadata: Metadata = {
 };
 
 type Params = Promise<{ token: string }>;
+type Search = Promise<{ fehler?: string | string[] }>;
 
-export default async function AbsagenPage({ params }: { params: Params }) {
+export default async function AbsagenPage({
+  params,
+  searchParams,
+}: {
+  params: Params;
+  searchParams: Search;
+}) {
   const { token } = await params;
-
-  const [booking] = await db
-    .select({
-      id: bookings.id,
-      reference: bookings.reference,
-      startsAt: bookings.startsAt,
-      movedBy: bookings.movedBy,
-      status: bookings.status,
-      lessonName: lessonTypes.name,
-      durationMinutes: lessonTypes.durationMinutes,
-    })
-    .from(bookings)
-    .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
-    .where(and(eq(bookings.cancelToken, token), gt(bookings.startsAt, new Date())))
-    .limit(1);
+  const { fehler } = await searchParams;
+  const booking = isLinkToken(token) ? await upcomingBooking(token) : undefined;
 
   if (!booking) {
     return (
@@ -68,11 +65,18 @@ export default async function AbsagenPage({ params }: { params: Params }) {
 
   return (
     <Shell title="Termin absagen?">
+      <TokenPageError code={fehler} />
       <div className="surface bg-paper p-5 md:p-6 max-w-xl">
         <p className="font-bold text-lg">{booking.lessonName ?? "Termin"}</p>
         <p className="nums text-slate mt-1">
           {formatDayLong(zurichDay(booking.startsAt))}, {zurichTime(booking.startsAt)} Uhr
         </p>
+        {/* Abgesagt wird der ganze Kurs, nicht nur der erste Tag. */}
+        {booking.secondStartsAt && (
+          <p className="nums text-slate">
+            und {formatDayLong(zurichDay(booking.secondStartsAt))}, {zurichTime(booking.secondStartsAt)} Uhr
+          </p>
+        )}
         <p className="nums text-fine text-slate mt-3">Referenz {booking.reference}</p>
       </div>
 
@@ -101,15 +105,32 @@ export default async function AbsagenPage({ params }: { params: Params }) {
 
       <form action={cancelBookingAction} className="mt-7 flex flex-wrap gap-3">
         <input type="hidden" name="token" value={token} />
-        <button type="submit" className="btn btn-primary">
-          Ja, Termin absagen
-        </button>
+        <SubmitButton pendingLabel="Wird abgesagt …">Ja, Termin absagen</SubmitButton>
         <Link href="/" className="btn btn-outline">
           Nein, Termin behalten
         </Link>
       </form>
     </Shell>
   );
+}
+
+async function upcomingBooking(token: string) {
+  const [booking] = await db
+    .select({
+      id: bookings.id,
+      reference: bookings.reference,
+      startsAt: bookings.startsAt,
+      secondStartsAt: bookings.secondStartsAt,
+      movedBy: bookings.movedBy,
+      status: bookings.status,
+      lessonName: lessonTypes.name,
+      durationMinutes: lessonTypes.durationMinutes,
+    })
+    .from(bookings)
+    .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
+    .where(and(eq(bookings.cancelToken, token), gt(bookings.startsAt, new Date())))
+    .limit(1);
+  return booking;
 }
 
 function Shell({ title, children }: { title: string; children: React.ReactNode }) {

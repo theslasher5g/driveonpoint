@@ -7,6 +7,7 @@ import { cancellationIsChargeable } from "@/lib/booking";
 import { sendCancellationNotification } from "@/lib/booking-mail";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
+import { isLinkToken } from "@/lib/form-input";
 import { consume } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { notifyWaitlist } from "@/lib/waitlist";
@@ -20,12 +21,34 @@ import { notifyWaitlist } from "@/lib/waitlist";
  */
 export async function cancelBookingAction(formData: FormData): Promise<void> {
   const token = String(formData.get("token") ?? "");
-  if (token.length < 20 || token.length > 100) redirect("/");
+  if (!isLinkToken(token)) redirect("/");
 
-  const ip = await clientIp();
-  const verdict = await consume(`absage:${ip}`, 20, 3600);
-  if (!verdict.ok) redirect("/?fehler=zu-viele-anfragen");
+  const outcome = await cancelByToken(token);
+  // Nur wer wirklich abgesagt hat, liest "Termin ist abgesagt". Sonst zurück
+  // zur Seite des Links: sie zeigt, wie es um den Termin steht.
+  if (outcome === "erledigt") redirect("/absagen/erledigt");
+  redirect(outcome === "unveraendert" ? `/absagen/${token}` : `/absagen/${token}?fehler=${outcome}`);
+}
 
+type Outcome = "erledigt" | "unveraendert" | "zu-viele-anfragen" | "technisch";
+
+async function cancelByToken(token: string): Promise<Outcome> {
+  try {
+    const ip = await clientIp();
+    const verdict = await consume(`absage:${ip}`, 20, 3600);
+    if (!verdict.ok) return "zu-viele-anfragen";
+
+    const cancelled = await cancel(token);
+    if (!cancelled) return "unveraendert";
+    await announce(cancelled);
+    return "erledigt";
+  } catch (error) {
+    console.error("Absage ist fehlgeschlagen:", error);
+    return "technisch";
+  }
+}
+
+async function cancel(token: string) {
   const now = new Date();
   const [cancelled] = await db
     .update(bookings)
@@ -45,7 +68,7 @@ export async function cancelBookingAction(formData: FormData): Promise<void> {
       and(
         eq(bookings.cancelToken, token),
         ne(bookings.status, "abgesagt"),
-        gt(bookings.startsAt, new Date()),
+        gt(bookings.startsAt, now),
       ),
     )
     .returning({
@@ -57,7 +80,16 @@ export async function cancelBookingAction(formData: FormData): Promise<void> {
       movedBy: bookings.movedBy,
     });
 
-  if (cancelled) {
+  return cancelled ? { ...cancelled, at: now } : null;
+}
+
+/**
+ * Protokoll, Warteliste und Meldung ans Postfach. Wirft nie: die Absage steht
+ * bereits, ein Mail- oder Datenbankproblem darf sie nicht als gescheitert
+ * erscheinen lassen.
+ */
+async function announce(cancelled: NonNullable<Awaited<ReturnType<typeof cancel>>>): Promise<void> {
+  try {
     await record("buchung.abgesagt", { label: "Kundschaft" }, { referenz: cancelled.reference });
     await notifyWaitlist(cancelled.lessonTypeId, cancelled.startsAt);
 
@@ -69,20 +101,15 @@ export async function cancelBookingAction(formData: FormData): Promise<void> {
           .limit(1)
       : [];
 
-    try {
-      await sendCancellationNotification({
-        reference: cancelled.reference,
-        lessonName: offering?.name ?? "Termin",
-        startsAt: cancelled.startsAt,
-        customerName: cancelled.customerName,
-        customerPhone: cancelled.customerPhone,
-        lateCancellation: cancellationIsChargeable(cancelled, now),
-      });
-    } catch (error) {
-      // Die Absage steht bereits; ein Mailproblem darf sie nicht zurücknehmen.
-      console.error("Absage-Benachrichtigung konnte nicht versendet werden:", error);
-    }
+    await sendCancellationNotification({
+      reference: cancelled.reference,
+      lessonName: offering?.name ?? "Termin",
+      startsAt: cancelled.startsAt,
+      customerName: cancelled.customerName,
+      customerPhone: cancelled.customerPhone,
+      lateCancellation: cancellationIsChargeable(cancelled, cancelled.at),
+    });
+  } catch (error) {
+    console.error("Absage-Benachrichtigung konnte nicht versendet werden:", error);
   }
-
-  redirect("/absagen/erledigt");
 }

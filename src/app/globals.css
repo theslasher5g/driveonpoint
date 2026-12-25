@@ -462,6 +462,15 @@
     transition: border-color 120ms ease;
   }
 
+  /* Nach einem Fehler springt das Formular zum ersten markierten Feld (siehe
+     form-field.tsx). Der Abstand hält es samt Beschriftung unter der
+     schwebenden Kopfzeile hervor. */
+  .field,
+  .notice,
+  input[type="checkbox"] {
+    scroll-margin-top: 8rem;
+  }
+
   .field:hover {
     border-color: color-mix(in srgb, var(--color-deep) 62%, transparent);
   }

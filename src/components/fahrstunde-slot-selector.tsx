@@ -13,11 +13,20 @@ import { formatDayLong } from "@/lib/time";
  * als wiederholtes "termin"-Feld in der Adresse, kein eigener Zustand nötig,
  * funktioniert auch ohne JavaScript (dann eben ohne die laufende Anzahl).
  */
-/** Gleich wie MAX_TERMINE in src/app/buchen/actions.ts. */
+/** Gleich wie MAX_TERMINE in src/app/buchen/holds.ts. */
 const MAX_SELECTED = 6;
 
-export function FahrstundeSlotSelector({ slots, slug }: { slots: Slot[]; slug: string }) {
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+export function FahrstundeSlotSelector({
+  slots,
+  slug,
+  preselected,
+}: {
+  slots: Slot[];
+  slug: string;
+  /** Schon gewählte Zeiten ("2026-03-02T08:00"), beim Zurückkommen aus der Adresse. */
+  preselected: string[];
+}) {
+  const [selected, setSelected] = useState<Set<string>>(new Set(preselected));
 
   const byDay = new Map<string, Slot[]>();
   const byValue = new Map<string, Slot>();
@@ -47,12 +56,15 @@ export function FahrstundeSlotSelector({ slots, slug }: { slots: Slot[]; slug: s
   }
 
   function toggle(value: string) {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(value)) next.delete(value);
-      else next.add(value);
-      return next;
-    });
+    const next = new Set(selected);
+    if (next.has(value)) next.delete(value);
+    else next.add(value);
+    setSelected(next);
+    // Die Auswahl steht auch in der Adresse: wer aus dem Formular mit
+    // "Zurück" hierher kommt, findet seine Zeiten noch angekreuzt.
+    const query = new URLSearchParams({ angebot: slug });
+    if (next.size > 0) query.set("auswahl", [...next].sort().join(","));
+    window.history.replaceState(null, "", `/buchen?${query}`);
   }
 
   return (
@@ -74,7 +86,9 @@ export function FahrstundeSlotSelector({ slots, slug }: { slots: Slot[]; slug: s
                 return (
                   <li key={slot.time}>
                     <label
-                      className={`nums block rounded-[var(--radius-control)] px-4 py-2.5 font-bold select-none transition-colors ${
+                      // Das Kästchen selbst ist unsichtbar, der Fokusring gehört
+                      // deshalb an die Beschriftung.
+                      className={`nums relative block rounded-[var(--radius-control)] px-4 py-2.5 font-bold select-none transition-colors has-[:focus-visible]:outline-3 has-[:focus-visible]:outline-offset-3 has-[:focus-visible]:outline-deep ${
                         checked
                           ? "bg-signal text-deep cursor-pointer"
                           : blocked

@@ -11,6 +11,7 @@ import {
 } from "@/lib/booking-mail";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
+import { isLinkToken } from "@/lib/form-input";
 import { consume } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { removeFromWaitlist } from "@/lib/waitlist";
@@ -27,14 +28,43 @@ import { zurichDay, zurichTime } from "@/lib/time";
  */
 export async function confirmBookingAction(formData: FormData): Promise<void> {
   const token = String(formData.get("token") ?? "");
-  if (token.length < 20 || token.length > 100) redirect("/");
+  if (!isLinkToken(token)) redirect("/");
 
-  const ip = await clientIp();
-  const verdict = await consume(`bestaetigung:${ip}`, 20, 3600);
-  if (!verdict.ok) redirect("/?fehler=zu-viele-anfragen");
+  const outcome = await confirmByToken(token);
+  // Nichts bestätigt: schon erledigt, abgelaufen oder ein falscher Link.
+  // Die Seite hinter demselben Link zeigt, welcher Fall es ist.
+  if (typeof outcome === "string") redirect(`/bestaetigen/${token}?fehler=${outcome}`);
+  if (outcome.length === 0) redirect(`/bestaetigen/${token}`);
 
+  let references = outcome.map((entry) => entry.reference);
+  try {
+    references = await announce(outcome);
+  } catch (error) {
+    // Bestätigt ist bestätigt: was danach schiefgeht, darf nicht als
+    // gescheiterte Buchung erscheinen.
+    console.error("Nach der Bestätigung ging etwas schief:", error);
+  }
+
+  redirect(
+    `/buchen/bestaetigt?${references.map((entry) => `ref=${encodeURIComponent(entry)}`).join("&")}`,
+  );
+}
+
+async function confirmByToken(token: string) {
+  try {
+    const ip = await clientIp();
+    const verdict = await consume(`bestaetigung:${ip}`, 20, 3600);
+    if (!verdict.ok) return "zu-viele-anfragen" as const;
+    return await confirm(token);
+  } catch (error) {
+    console.error("Bestätigung ist fehlgeschlagen:", error);
+    return "technisch" as const;
+  }
+}
+
+async function confirm(token: string) {
   const now = new Date();
-  const confirmed = await db
+  return db
     .update(bookings)
     .set({ status: "bestaetigt", confirmedAt: now, confirmExpiresAt: null, updatedAt: now })
     .where(
@@ -58,11 +88,10 @@ export async function confirmBookingAction(formData: FormData): Promise<void> {
       customerPhone: bookings.customerPhone,
       customerNote: bookings.customerNote,
     });
+}
 
-  // Nichts bestätigt: schon erledigt, abgelaufen oder ein falscher Link.
-  // Die Seite hinter demselben Link zeigt, welcher Fall es ist.
-  if (confirmed.length === 0) redirect(`/bestaetigen/${encodeURIComponent(token)}`);
-
+/** Warteliste, Protokoll und beide Mails. Liefert die Referenzen in zeitlicher Reihenfolge. */
+async function announce(confirmed: Awaited<ReturnType<typeof confirm>>): Promise<string[]> {
   confirmed.sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
 
   // Wer den Kurs jetzt gebucht hat, steht nicht mehr auf dessen Warteliste.
@@ -157,8 +186,5 @@ export async function confirmBookingAction(formData: FormData): Promise<void> {
     console.error("Benachrichtigung ans Postfach konnte nicht versendet werden:", error);
   }
 
-  const refQuery = appointments
-    .map((entry) => `ref=${encodeURIComponent(entry.reference)}`)
-    .join("&");
-  redirect(`/buchen/bestaetigt?${refQuery}`);
+  return appointments.map((entry) => entry.reference);
 }

@@ -1,8 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
+import { SubmitButton } from "@/components/submit-button";
+import { TokenPageError } from "@/components/token-page-error";
 import { db } from "@/lib/db";
 import { lessonTypes, waitlistEntries } from "@/lib/db/schema";
+import { isLinkToken } from "@/lib/form-input";
 import { formatDayLong, zurichDay, zurichTime } from "@/lib/time";
 import { leaveWaitlistAction } from "./actions";
 
@@ -14,25 +17,31 @@ export const metadata: Metadata = {
 };
 
 type Params = Promise<{ token: string }>;
+type Search = Promise<{ fehler?: string | string[] }>;
 
 // Ein Knopf statt Löschen beim Aufruf: Mailprogramme öffnen Links zur
 // Vorschau, und das soll niemanden von der Liste werfen.
 export default async function WartelisteAustragenPage({
   params,
+  searchParams,
 }: {
   params: Params;
+  searchParams: Search;
 }) {
   const { token } = await params;
+  const { fehler } = await searchParams;
 
-  const [entry] = await db
-    .select({
-      startsAt: waitlistEntries.startsAt,
-      lessonName: lessonTypes.name,
-    })
-    .from(waitlistEntries)
-    .innerJoin(lessonTypes, eq(lessonTypes.id, waitlistEntries.lessonTypeId))
-    .where(eq(waitlistEntries.token, token))
-    .limit(1);
+  const [entry] = isLinkToken(token)
+    ? await db
+        .select({
+          startsAt: waitlistEntries.startsAt,
+          lessonName: lessonTypes.name,
+        })
+        .from(waitlistEntries)
+        .innerJoin(lessonTypes, eq(lessonTypes.id, waitlistEntries.lessonTypeId))
+        .where(eq(waitlistEntries.token, token))
+        .limit(1)
+    : [];
 
   if (!entry) {
     return (
@@ -51,6 +60,7 @@ export default async function WartelisteAustragenPage({
 
   return (
     <Shell title="Von der Warteliste streichen?">
+      <TokenPageError code={fehler} />
       <div className="surface bg-paper p-5 md:p-6 max-w-xl">
         <p className="font-bold text-lg">{entry.lessonName}</p>
         <p className="nums text-slate mt-1">
@@ -65,9 +75,7 @@ export default async function WartelisteAustragenPage({
 
       <form action={leaveWaitlistAction} className="mt-7 flex flex-wrap gap-3">
         <input type="hidden" name="token" value={token} />
-        <button type="submit" className="btn btn-primary">
-          Ja, streichen
-        </button>
+        <SubmitButton pendingLabel="Wird gestrichen …">Ja, streichen</SubmitButton>
         <Link href="/" className="btn btn-outline">
           Nein, drauf bleiben
         </Link>

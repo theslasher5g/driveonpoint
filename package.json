@@ -16,12 +16,12 @@
     "@node-rs/argon2": "2.0.2",
     "@react-pdf/renderer": "4.9.0",
     "drizzle-orm": "0.45.2",
-    "next": "15.5.27",
-    "nodemailer": "10.0.10",
+    "next": "15.5.31",
+    "nodemailer": "10.6.11",
     "pg": "8.13.1",
     "qrcode": "1.5.4",
-    "react": "19.0.0",
-    "react-dom": "19.0.0",
+    "react": "19.0.9",
+    "react-dom": "19.0.9",
     "zod": "3.24.1"
   },
   "devDependencies": {
@@ -32,9 +32,14 @@
     "@types/qrcode": "1.5.6",
     "@types/react": "19.0.7",
     "@types/react-dom": "19.0.3",
-    "drizzle-kit": "0.28.1",
+    "drizzle-kit": "0.31.11",
     "tailwindcss": "4.3.3",
-    "tsx": "4.19.2",
+    "tsx": "4.23.16",
     "typescript": "5.7.3"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "8.5.28"
+    }
   }
 }

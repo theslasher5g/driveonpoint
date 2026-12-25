@@ -1,9 +1,36 @@
 import "server-only";
+import { createHmac } from "node:crypto";
 import { and, count, eq, gt, lt, sql } from "drizzle-orm";
 import { db } from "./db";
 import { ipBlocks, rateLimitHits } from "./db/schema";
+import { env } from "./env";
 
 export type RateVerdict = { ok: true } | { ok: false; retryAfterSeconds: number };
+
+/**
+ * Wofür eine Sperre gilt. Getrennt, weil eine ausgelöste Formularfalle im
+ * selben Netz (Schule, Firmen-WLAN, Mobilfunk) sonst auch das Team aussperrt
+ * und umgekehrt ein vertipptes Passwort die Buchung blockiert.
+ */
+export type BlockScope = "formular" | "anmeldung";
+
+/**
+ * Adressen und Mailadressen landen nur als Prüfsumme in der Datenbank, wie in
+ * der Datenschutzerklärung zugesagt. Geschlüsselt, weil sich der gesamte
+ * IPv4-Raum sonst in Minuten durchrechnen liesse.
+ */
+function fingerprint(value: string): string {
+  return createHmac("sha256", env.sessionSecret).update(value).digest("hex").slice(0, 32);
+}
+
+/** Der Zweck vor dem ersten Doppelpunkt bleibt lesbar, der Rest wird verdeckt. */
+function bucketKey(bucket: string): string {
+  const cut = bucket.indexOf(":");
+  if (cut < 0) return bucket;
+  return `${bucket.slice(0, cut)}:${fingerprint(bucket.slice(cut + 1))}`;
+}
+
+const blockKey = (scope: BlockScope, ip: string) => `${scope}:${fingerprint(ip)}`;
 
 /**
  * Gleitendes Zeitfenster. Zählt die Treffer der letzten `windowSeconds` und
@@ -18,12 +45,18 @@ export type RateVerdict = { ok: true } | { ok: false; retryAfterSeconds: number 
  * dem Limit lesen, bevor eine von ihnen ihren Treffer einträgt, und so
  * gemeinsam über das Limit hinaus durchkommen — bei automatisiertem
  * Durchprobieren keine bloss theoretische Lücke.
+ *
+ * `amount`: so viele Treffer auf einmal beanspruchen, ganz oder gar nicht —
+ * etwa eine Buchung mit mehreren Terminen. Muss vor der eigentlichen Arbeit
+ * geschehen, nachträglich gezählt laufen gleichzeitige Anfragen durch.
  */
 export async function consume(
-  bucket: string,
+  rawBucket: string,
   limit: number,
   windowSeconds: number,
+  amount = 1,
 ): Promise<RateVerdict> {
+  const bucket = bucketKey(rawBucket);
   const since = new Date(Date.now() - windowSeconds * 1000);
 
   return db.transaction(async (tx) => {
@@ -34,18 +67,18 @@ export async function consume(
       .from(rateLimitHits)
       .where(and(eq(rateLimitHits.bucket, bucket), gt(rateLimitHits.occurredAt, since)));
 
-    if ((existing?.hits ?? 0) >= limit) {
+    if ((existing?.hits ?? 0) + amount > limit) {
       return { ok: false, retryAfterSeconds: windowSeconds };
     }
 
-    await tx.insert(rateLimitHits).values({ bucket });
+    await tx.insert(rateLimitHits).values(Array.from({ length: amount }, () => ({ bucket })));
     return { ok: true };
   });
 }
 
 /** Trägt einen Treffer ein, ohne eine Obergrenze zu prüfen. */
 export async function hit(bucket: string): Promise<void> {
-  await db.insert(rateLimitHits).values({ bucket });
+  await db.insert(rateLimitHits).values({ bucket: bucketKey(bucket) });
 }
 
 /** Zählt die Treffer, ohne einen neuen einzutragen. */
@@ -54,12 +87,12 @@ export async function currentHits(bucket: string, windowSeconds: number): Promis
   const [row] = await db
     .select({ hits: count() })
     .from(rateLimitHits)
-    .where(and(eq(rateLimitHits.bucket, bucket), gt(rateLimitHits.occurredAt, since)));
+    .where(and(eq(rateLimitHits.bucket, bucketKey(bucket)), gt(rateLimitHits.occurredAt, since)));
   return row?.hits ?? 0;
 }
 
 export async function clearBucket(bucket: string): Promise<void> {
-  await db.delete(rateLimitHits).where(eq(rateLimitHits.bucket, bucket));
+  await db.delete(rateLimitHits).where(eq(rateLimitHits.bucket, bucketKey(bucket)));
 }
 
 /**
@@ -69,13 +102,18 @@ export async function clearBucket(bucket: string): Promise<void> {
  * Server nicht zur Verfügung: sie wird beim ersten Router ersetzt und
  * erreicht das Internet nie.
  */
-export async function blockIp(ip: string, minutes: number, reason: string): Promise<void> {
+export async function blockIp(
+  ip: string,
+  minutes: number,
+  reason: string,
+  scope: BlockScope = "formular",
+): Promise<void> {
   if (ip === "unbekannt") return;
   const blockedUntil = new Date(Date.now() + minutes * 60_000);
 
   await db
     .insert(ipBlocks)
-    .values({ ip, reason, blockedUntil })
+    .values({ ip: blockKey(scope, ip), reason, blockedUntil })
     .onConflictDoUpdate({
       target: ipBlocks.ip,
       // Eine laufende, längere Sperre soll nicht verkürzt werden.
@@ -86,12 +124,15 @@ export async function blockIp(ip: string, minutes: number, reason: string): Prom
     });
 }
 
-export async function blockedUntil(ip: string): Promise<Date | null> {
+export async function blockedUntil(
+  ip: string,
+  scope: BlockScope = "formular",
+): Promise<Date | null> {
   if (ip === "unbekannt") return null;
   const [row] = await db
     .select({ until: ipBlocks.blockedUntil })
     .from(ipBlocks)
-    .where(and(eq(ipBlocks.ip, ip), gt(ipBlocks.blockedUntil, new Date())))
+    .where(and(eq(ipBlocks.ip, blockKey(scope, ip)), gt(ipBlocks.blockedUntil, new Date())))
     .limit(1);
   return row?.until ?? null;
 }

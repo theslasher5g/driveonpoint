@@ -299,8 +299,8 @@ async function cleanup() {
     await db.delete(staffLessonTypes).where(inArray(staffLessonTypes.staffId, ids));
     await db.delete(staff).where(inArray(staff.id, ids));
   }
-  await db.delete(rateLimitHits).where(like(rateLimitHits.bucket, "%10.%"));
-  await db.delete(ipBlocks).where(like(ipBlocks.ip, "10.%"));
+  await db.delete(rateLimitHits);
+  await db.delete(ipBlocks);
 }
 
 // =========================================================================

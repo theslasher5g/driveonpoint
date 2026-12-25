@@ -2,6 +2,7 @@ import "server-only";
 import { eq } from "drizzle-orm";
 import { db } from "./db";
 import { systemChecks } from "./db/schema";
+import { maskText } from "./log";
 
 /**
  * Betriebsteile, die ihren letzten Erfolg und Fehler festhalten. Wer
@@ -23,7 +24,7 @@ export async function markOk(key: CheckKey): Promise<void> {
 
 /** Fehler vermerken, mit einer kurzen Beschreibung für die Team-Übersicht. */
 export async function markError(key: CheckKey, error: unknown): Promise<void> {
-  const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+  const message = maskText(error instanceof Error ? error.message : String(error)).slice(0, 300);
   try {
     await db
       .insert(systemChecks)

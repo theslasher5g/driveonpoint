@@ -16,6 +16,10 @@ export async function register() {
     // Beim Bauen gibt es weder Geheimnisse noch Datenbank.
     if (process.env.NEXT_PHASE === "phase-production-build") return;
 
+    // Zuerst: ab hier landen keine Kundendaten mehr im Protokoll.
+    const { installSafeConsole } = await import("./lib/log");
+    installSafeConsole();
+
     const { assertEnvironment } = await import("./lib/env");
     assertEnvironment();
 

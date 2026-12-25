@@ -381,8 +381,20 @@ export const bookings = pgTable(
     index("bookings_staff_start_idx").on(t.staffId, t.startsAt),
     index("bookings_purge_idx").on(t.purgeAfter),
     index("bookings_confirm_token_idx").on(t.confirmToken),
+    index("bookings_lesson_start_idx").on(t.lessonTypeId, t.startsAt),
   ],
 );
+
+/**
+ * Adressen, die schon einmal um eine Bewertung gebeten wurden — nur als
+ * Prüfsumme mit Server-Geheimnis. Der Aufräumlauf leert die Adresse in der
+ * Buchung nach 30 Tagen; ohne diesen Merker bekäme dieselbe Person danach
+ * eine zweite Anfrage, obwohl genau eine versprochen ist.
+ */
+export const reviewRequests = pgTable("review_requests", {
+  emailHash: text("email_hash").primaryKey(),
+  requestedAt: timestamp("requested_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 /**
  * Warteliste für ausgebuchte Kurstermine (VKU, Nothilfekurs).

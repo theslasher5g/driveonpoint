@@ -18,8 +18,16 @@ function transport(): Transporter {
     // Zertifikat. Bei einem externen Anbieter über das Internet gehört hier
     // zwingend die Prüfung aktiviert.
     tls: { rejectUnauthorized: env.smtp.host !== "mail" },
+    // Mit Zugangsdaten nie unverschlüsselt weiterreden: ohne diese Zeile
+    // liesse sich STARTTLS unterwegs herausfiltern.
+    requireTLS: !env.smtp.secure && Boolean(env.smtp.user),
     pool: true,
     maxConnections: 3,
+    // Vorgabe wären bis zu zwei Minuten: so lange stünde sonst die Kundschaft
+    // nach dem Absenden vor einem drehenden Knopf, wenn der Mailserver hängt.
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
   });
 
   globalForMail.__dopMail = created;
@@ -44,6 +52,20 @@ export type Mail = {
   attachments?: { filename: string; content: string; contentType: string }[];
 };
 
+/**
+ * Der Mailserver nimmt genau diese Empfängeradresse nicht an (Tippfehler,
+ * Postfach gibt es nicht). Der Versand als Ganzes funktioniert dann.
+ */
+export function isRecipientRejected(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const detail = error as Error & { code?: string; responseCode?: number; command?: string };
+  return (
+    detail.code === "EENVELOPE" &&
+    /^RCPT TO/i.test(detail.command ?? "") &&
+    [550, 551, 553].includes(detail.responseCode ?? 0)
+  );
+}
+
 export async function sendMail(mail: Mail): Promise<void> {
   // Zeilenumbrüche in Kopfzeilen erlauben das Anhängen weiterer Empfänger.
   const to = mail.to.replace(/[\r\n]/g, "").trim();
@@ -55,7 +77,9 @@ export async function sendMail(mail: Mail): Promise<void> {
     // Festhalten, damit ein gestörter Mailversand in der Team-Übersicht
     // auffällt (monitoring.ts). Der Aufrufer entscheidet weiter selbst,
     // wie schlimm der Fehler für ihn ist.
-    await markError("mail", error);
+    // Eine einzelne abgelehnte Adresse ist keine Störung: sonst löste jeder
+    // Tippfehler im Buchungsformular einen Fehlalarm aus.
+    if (!isRecipientRejected(error)) await markError("mail", error);
     throw error;
   }
   await markOk("mail");

@@ -89,14 +89,15 @@ export const site = {
       title: "Nothilfekurs",
       lead: "Im Nothilfekurs lernst du, was bei einem Unfall zu tun ist: die Unfallstelle sichern, Hilfe rufen, jemanden wiederbeleben. Und du übst, dabei ruhig zu bleiben.",
       duration: "10 Stunden",
-      minAge: "14 Jahre",
+      // Steht immer nach "ab".
+      minAge: "14 Jahren",
       note: "Pflicht, bevor du zur Theorieprüfung darfst",
     },
     vku: {
       title: "Verkehrskundeunterricht",
       lead: "Im VKU geht es um das, was beim Fahren im Kopf passiert: Gefahren früh sehen, Bremswege einschätzen, Reaktionszeit und sicheres Verhalten im Verkehr.",
-      topics: ["Gefahrenwahrnehmung", "Physikalische Grundlagen", "Sicheres Verhalten"],
-      note: "Pflicht vor der praktischen Prüfung, egal bei welcher Fahrschule du fährst",
+      topics: ["Gefahrenwahrnehmung", "Rücksicht im Verkehr", "Defensive Fahrweise"],
+      note: "Pflicht vor der Anmeldung zur Theorieprüfung, egal bei welcher Fahrschule du fährst",
     },
     fahrstunden: {
       title: "Fahrstunden",
@@ -118,6 +119,15 @@ export const site = {
       meta: "10 Stunden, ab 14 Jahren",
     },
     {
+      title: "Verkehrskundeunterricht",
+      // Kurzform für die Strasse auf der Startseite: das ganze Wort ist
+      // breiter als eine der sieben Spalten.
+      short: "Verkehrskunde",
+      withUs: true,
+      body: "Vier Blöcke zu zwei Stunden an vier Tagen. Ab 2027 obligatorisch, bevor du dich zur Theorieprüfung anmeldest.",
+      meta: "8 Stunden an 4 Tagen",
+    },
+    {
       title: "Sehtest und Gesuch",
       withUs: false,
       body: "Sehtest bei Optiker oder Augenarzt, danach das Gesuch beim Strassenverkehrsamt deines Wohnkantons einreichen.",
@@ -127,16 +137,7 @@ export const site = {
       title: "Theorieprüfung",
       withUs: false,
       body: "Die Basistheorie am Computer. Wer sie besteht, erhält den Lernfahrausweis und darf mit Begleitung fahren.",
-      meta: "50 Fragen, 45 Minuten",
-    },
-    {
-      title: "Verkehrskundeunterricht",
-      // Kurzform für die Strasse auf der Startseite: das ganze Wort ist
-      // breiter als eine der sieben Spalten.
-      short: "Verkehrskunde",
-      withUs: true,
-      body: "Zwei Abende zu je vier Lektionen. Obligatorisch, bevor du zur praktischen Prüfung antreten darfst.",
-      meta: "8 Lektionen an 2 Abenden",
+      meta: "55 Fragen am Computer",
     },
     {
       title: "Fahrstunden",
@@ -153,8 +154,8 @@ export const site = {
     {
       title: "Weiterausbildung WAB",
       withUs: false,
-      body: "Ein Kurstag innerhalb der Probezeit. Danach wird der Ausweis unbefristet ausgestellt.",
-      meta: "1 Tag, innert 3 Jahren",
+      body: "Ein Kurstag, spätestens 12 Monate nachdem du den Führerausweis auf Probe bekommen hast. Nach der Probezeit wird der Ausweis unbefristet ausgestellt.",
+      meta: "1 Tag, innert 12 Monaten",
     },
   ],
 

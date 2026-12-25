@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: `Weg zum Führerausweis in ${site.contact.city}`,
-  description: `Nothilfekurs, Sehtest, Theorieprüfung, VKU, Fahrstunden, praktische Prüfung, WAB — die sieben Schritte zum Führerausweis Kategorie B, mit einer Fahrschule in ${site.contact.city}.`,
+  description: `Nothilfekurs, VKU, Sehtest, Theorieprüfung, Fahrstunden, praktische Prüfung, WAB — die sieben Schritte zum Führerausweis Kategorie B, mit einer Fahrschule in ${site.contact.city}.`,
   alternates: { canonical: "/ausbildungsweg" },
 };
 
@@ -31,7 +31,7 @@ export default function AusbildungswegPage() {
           Dauer und Ort stehen ab 640px rechts auf der Höhe des Titels statt
           auf einer eigenen Zeile darunter — wie in der Kurzfassung auf der
           Startseite. Auf dem Telefon bleibt dafür kein Platz: "Verkehrs-
-          kundeunterricht" neben "8 Lektionen an 4 Abenden" brach mitten im
+          kundeunterricht" neben "8 Stunden an 4 Tagen" brach mitten im
           Wort um, weil beide sich eine viel zu schmale Zeile teilen mussten
           — nicht nur bei diesem Titel, sondern bei praktisch jedem.
         */}
@@ -73,14 +73,16 @@ export default function AusbildungswegPage() {
                 <h3 className="text-lg">Der Lernfahrausweis läuft ab</h3>
                 <p className="text-slate mt-2">
                   Er gilt zwei Jahre. Wer die praktische Prüfung bis dahin nicht bestanden hat,
-                  muss die Theorieprüfung wiederholen. Plane die Fahrstunden also nicht ans Ende.
+                  braucht einen neuen, und den gibt es nicht beliebig oft. Die bestandene
+                  Theorieprüfung bleibt gültig. Plane die Fahrstunden trotzdem nicht ans Ende.
                 </p>
               </div>
               <div>
                 <h3 className="text-lg">Der VKU ist ausgebucht</h3>
                 <p className="text-slate mt-2">
-                  Vor den Sommerferien sind die Kurse schnell voll. Buche den VKU am besten, sobald
-                  du den Lernfahrausweis beantragt hast, und nicht erst, wenn die Fahrstunden laufen.
+                  Vor den Sommerferien sind die Kurse schnell voll. Ohne VKU kannst du dich
+                  nicht zur Theorieprüfung anmelden. Buche ihn deshalb früh, möglich ist er ab sechs
+                  Monate vor dem Mindestalter für den Ausweis.
                 </p>
               </div>
             </div>

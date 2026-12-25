@@ -25,8 +25,8 @@ const OFFERS = [
     href: "/vku",
     slug: "vku",
     title: site.offers.vku.title,
-    meta: "8 Lektionen an 2 Abenden",
-    body: "Gefahren früh erkennen und einschätzen. Pflicht vor der praktischen Prüfung.",
+    meta: "8 Stunden an 4 Tagen",
+    body: "Gefahren früh erkennen und einschätzen. Pflicht vor der Theorieprüfung.",
   },
   {
     href: "/nothilfekurs",
@@ -49,12 +49,15 @@ export default async function HomePage() {
     const [found, types, bundles] = await Promise.all([activePromotions(), listLessonTypes(), listPackages()]);
     promotions = found;
     for (const type of types) {
-      prices.set(type.slug, { final: applyPromotions(type, found).finalRappen, regular: type.priceRappen });
+      const final = applyPromotions(type, found).finalRappen;
+      prices.set(type.slug, { final, regular: type.priceRappen });
       for (const bundle of bundles) {
         if (bundle.lessonTypeId !== type.id || !bundle.lessons) continue;
         const perLesson = Math.round(bundle.priceRappen / bundle.lessons);
         const current = bestBundle.get(type.slug);
-        if (perLesson < type.priceRappen && (!current || perLesson < current.perLesson)) {
+        // Gegen den heutigen Preis: während einer Aktion kann die Einzellektion
+        // günstiger sein als im Abo.
+        if (perLesson < final && (!current || perLesson < current.perLesson)) {
           bestBundle.set(type.slug, { label: bundle.label, perLesson });
         }
       }

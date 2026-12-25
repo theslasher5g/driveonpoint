@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { useActionState, useState, useTransition } from "react";
+import { useActionState, useState } from "react";
 import { useFormStatus } from "react-dom";
 import {
   confirmMfaSetupAction,
@@ -15,17 +15,15 @@ import { RecoveryCodesNotice } from "./recovery-codes-notice";
 
 const EMPTY_CONFIRM: MfaConfirmState = {};
 
-export function MfaSetup({ enabled }: { enabled: boolean }) {
-  if (enabled) return <MfaEnabled />;
-  return <MfaDisabled />;
-}
+const EMPTY_SETUP: MfaSetupState = {};
 
-function MfaDisabled() {
-  const [pending, startTransition] = useTransition();
-  const [setup, setSetup] = useState<MfaSetupState | null>(null);
+export function MfaSetup({ enabled }: { enabled: boolean }) {
+  // Hier oben statt in MfaDisabled: nach der Bestätigung lädt die Seite mit
+  // enabled=true neu, und die Wiederherstellungscodes verschwänden mit dem
+  // Formular, bevor sie jemand notieren kann.
   const [confirmState, confirmAction] = useActionState(confirmMfaSetupAction, EMPTY_CONFIRM);
 
-  if (confirmState.codes) {
+  if (enabled && confirmState.codes) {
     return (
       <div className="max-w-md space-y-5">
         <p className="notice notice-success">
@@ -38,37 +36,47 @@ function MfaDisabled() {
       </div>
     );
   }
+  if (enabled) return <MfaEnabled />;
+  return <MfaDisabled confirmState={confirmState} confirmAction={confirmAction} />;
+}
 
-  if (!setup) {
+function MfaDisabled({
+  confirmState,
+  confirmAction,
+}: {
+  confirmState: MfaConfirmState;
+  confirmAction: (formData: FormData) => void;
+}) {
+  const [setup, setupAction] = useActionState(startMfaSetupAction, EMPTY_SETUP);
+
+  if (!setup.qrDataUrl) {
     return (
-      <div className="max-w-md">
-        <p className="text-slate mb-5">
+      <form action={setupAction} className="max-w-md space-y-4">
+        <p className="text-slate">
           Schützt dein Konto mit einem zusätzlichen Code aus einer Authenticator-App (Google
           Authenticator, Authy, 1Password oder ähnlich). Läuft vollständig lokal auf deinem
           Telefon — es wird nichts an einen fremden Dienst übertragen.
         </p>
-        <button
-          type="button"
-          disabled={pending}
-          onClick={() =>
-            startTransition(async () => {
-              const result = await startMfaSetupAction();
-              setSetup(result);
-            })
-          }
-          className="btn btn-primary"
-        >
-          {pending ? "Wird vorbereitet …" : "MFA einrichten"}
-        </button>
-      </div>
-    );
-  }
-
-  if (setup.error) {
-    return (
-      <p role="alert" className="notice notice-error max-w-md">
-        {setup.error}
-      </p>
+        {setup.error && (
+          <p role="alert" className="notice notice-error">
+            {setup.error}
+          </p>
+        )}
+        <div>
+          <label className="field-label" htmlFor="mfa-passwort">
+            Aktuelles Passwort
+          </label>
+          <input
+            id="mfa-passwort"
+            name="passwort"
+            type="password"
+            autoComplete="current-password"
+            className="field"
+            required
+          />
+        </div>
+        <StartButton />
+      </form>
     );
   }
 
@@ -78,16 +86,14 @@ function MfaDisabled() {
         <li>
           <p className="font-bold text-deep">1. QR-Code scannen</p>
           <p className="mt-1">Öffne deine Authenticator-App und scanne diesen Code:</p>
-          {setup.qrDataUrl && (
-            <Image
-              src={setup.qrDataUrl}
-              alt="QR-Code für die Einrichtung der Zwei-Faktor-Authentifizierung"
-              width={240}
-              height={240}
-              unoptimized
-              className="surface border border-deep/12 mt-3"
-            />
-          )}
+          <Image
+            src={setup.qrDataUrl}
+            alt="QR-Code für die Einrichtung der Zwei-Faktor-Authentifizierung"
+            width={240}
+            height={240}
+            unoptimized
+            className="surface border border-deep/12 mt-3"
+          />
         </li>
         <li>
           <p className="font-bold text-deep">Geht der Scan nicht?</p>
@@ -233,6 +239,15 @@ function CodeInput() {
       placeholder="000000"
       required
     />
+  );
+}
+
+function StartButton() {
+  const { pending } = useFormStatus();
+  return (
+    <button type="submit" className="btn btn-primary" disabled={pending}>
+      {pending ? "Wird vorbereitet …" : "MFA einrichten"}
+    </button>
   );
 }
 

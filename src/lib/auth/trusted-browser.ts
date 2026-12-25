@@ -15,6 +15,12 @@ import { env } from "../env";
  * das es ausgestellt wurde, und fällt weg, wenn das Passwort geändert, MFA
  * zurückgesetzt oder das Konto deaktiviert wird (destroyAllSessions) — oder
  * wenn die Person unter "Mein Konto" alle gemerkten Browser vergisst.
+ *
+ * Konten ohne MFA bekommen dasselbe Cookie nach jeder gelungenen Anmeldung.
+ * Es erspart ihnen nichts (das Passwort allein genügt dort ohnehin), weist
+ * den Browser aber als bekannt aus, wenn das Konto gerade angegriffen wird
+ * (siehe team/anmelden/actions.ts). Wer MFA einschaltet, beginnt deshalb mit
+ * leerer Liste.
  */
 
 const COOKIE = "dop_browser";

@@ -1,12 +1,14 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import QRCode from "qrcode";
 import { record } from "@/lib/audit";
+import { notifyAccountChange } from "@/lib/auth/account-mail";
 import { requireUser } from "@/lib/auth/guard";
+import { checkSecondFactor, claimTotp, SECOND_FACTOR_ERROR } from "@/lib/auth/second-factor";
 import {
   createSession,
   destroyAllSessions,
@@ -25,7 +27,7 @@ import {
 } from "@/lib/auth/totp";
 import { forgetTrustedBrowsers } from "@/lib/auth/trusted-browser";
 import { db } from "@/lib/db";
-import { staff } from "@/lib/db/schema";
+import { staff, trustedBrowsers } from "@/lib/db/schema";
 import { consume } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { site } from "@/lib/site";
@@ -48,19 +50,34 @@ const schema = z
     message: "Das neue Passwort muss sich vom alten unterscheiden.",
   });
 
+/**
+ * Prüft das aktuelle Passwort und liefert die Fehlermeldung, falls es nicht
+ * stimmt. Ein gemeinsamer Zähler für alles, was das Passwort verlangt: er
+ * begrenzt das Durchprobieren durch jemanden, der einen unbeaufsichtigten
+ * Rechner vorfindet.
+ */
+async function confirmPassword(staffId: string, password: string): Promise<string | null> {
+  const verdict = await consume(`passwortwechsel:${staffId}`, 10, 900);
+  if (!verdict.ok) return "Zu viele Versuche. Bitte in 15 Minuten erneut.";
+
+  const [account] = await db
+    .select({ passwordHash: staff.passwordHash })
+    .from(staff)
+    .where(eq(staff.id, staffId))
+    .limit(1);
+  if (!account) return "Konto nicht gefunden.";
+
+  return (await verifyPassword(account.passwordHash, password))
+    ? null
+    : "Das aktuelle Passwort stimmt nicht.";
+}
+
 export async function changePasswordAction(
   _previous: AccountState,
   formData: FormData,
 ): Promise<AccountState> {
   const user = await requireUser();
   const ip = await clientIp();
-
-  // Begrenzt das Durchprobieren des aktuellen Passworts durch jemanden,
-  // der einen unbeaufsichtigten Rechner vorfindet.
-  const verdict = await consume(`passwortwechsel:${user.id}`, 10, 900);
-  if (!verdict.ok) {
-    return { error: "Zu viele Versuche. Bitte in 15 Minuten erneut." };
-  }
 
   const parsed = schema.safeParse({
     aktuell: formData.get("aktuell"),
@@ -70,23 +87,19 @@ export async function changePasswordAction(
 
   if (!parsed.success) return { error: parsed.error.issues[0].message };
 
-  const [account] = await db
-    .select({ passwordHash: staff.passwordHash })
-    .from(staff)
-    .where(eq(staff.id, user.id))
-    .limit(1);
-
-  if (!account) return { error: "Konto nicht gefunden." };
-
-  if (!(await verifyPassword(account.passwordHash, parsed.data.aktuell))) {
-    return { error: "Das aktuelle Passwort stimmt nicht." };
-  }
+  const refused = await confirmPassword(user.id, parsed.data.aktuell);
+  if (refused) return { error: refused };
 
   await db
     .update(staff)
     .set({
       passwordHash: await hashPassword(parsed.data.neu),
       mustChangePassword: false,
+      // Mit dem Startpasswort war eine zweite Person im Spiel. Wer es kannte,
+      // soll auch den Kalender-Link nicht behalten. Bei einem gewöhnlichen
+      // Wechsel bleibt der Link, sonst bräche jedes Abonnement ab; erneuern
+      // lässt er sich daneben von Hand.
+      ...(user.mustChangePassword ? { calendarToken: newCalendarToken() } : {}),
       updatedAt: new Date(),
     })
     .where(eq(staff.id, user.id));
@@ -99,6 +112,7 @@ export async function changePasswordAction(
   await createSession(user.id, { userAgent: store.get("user-agent"), ip });
 
   await record("passwort.geaendert", { id: user.id, label: user.name });
+  notifyAccountChange(user, "passwort-geaendert");
   // Das ganze Layout: mit dem Startpasswort war alles ausser „Mein Konto“
   // gesperrt, und der Hinweis oben auf dieser Seite muss verschwinden.
   revalidatePath("/team", "layout");
@@ -133,18 +147,25 @@ export type MfaSetupState = {
  * bestätigtes Geheimnis — sonst bliebe nach einem Abbruch ein verwaistes
  * zurück, das QR-Code und tatsächlich gespeicherter Wert auseinanderlaufen
  * liesse.
+ *
+ * Verlangt das Passwort: sonst könnte jemand an einem offenen Gerät sein
+ * eigenes Telefon als zweiten Faktor eintragen und die rechtmässige Person
+ * damit dauerhaft aussperren.
  */
-export async function startMfaSetupAction(): Promise<MfaSetupState> {
+export async function startMfaSetupAction(
+  _previous: MfaSetupState,
+  formData: FormData,
+): Promise<MfaSetupState> {
   const user = await requireUser();
 
   if (user.totpEnabled) {
     return { error: "MFA ist bereits eingerichtet. Zuerst deaktivieren, um es neu einzurichten." };
   }
 
-  const verdict = await consume(`mfa-einrichten-start:${user.id}`, 20, 600);
-  if (!verdict.ok) {
-    return { error: "Zu viele Versuche. Bitte in 10 Minuten erneut." };
-  }
+  const password = String(formData.get("passwort") ?? "").slice(0, 200);
+  if (!password) return { error: "Bitte gib dein aktuelles Passwort ein." };
+  const refused = await confirmPassword(user.id, password);
+  if (refused) return { error: refused };
 
   const secret = generateSecret();
 
@@ -166,7 +187,11 @@ export async function confirmMfaSetupAction(
   formData: FormData,
 ): Promise<MfaConfirmState> {
   const user = await requireUser();
-  const code = String(formData.get("code") ?? "").trim();
+  const code = String(formData.get("code") ?? "").replace(/\s+/g, "");
+
+  // Sonst gäbe es hier neue Wiederherstellungscodes an der Prüfung in
+  // regenerateRecoveryCodesAction vorbei.
+  if (user.totpEnabled) return { error: "MFA ist bereits eingerichtet." };
 
   const verdict = await consume(`mfa-einrichten:${user.id}`, 10, 600);
   if (!verdict.ok) return { error: "Zu viele Versuche. Bitte in 10 Minuten erneut." };
@@ -178,25 +203,41 @@ export async function confirmMfaSetupAction(
     .limit(1);
 
   const secret = account?.totpSecret ? decryptSecret(account.totpSecret) : null;
-  if (!secret) return { error: "Keine Einrichtung im Gang. Bitte von vorne beginnen." };
+  if (!account?.totpSecret || !secret) {
+    return { error: "Keine Einrichtung im Gang. Bitte von vorne beginnen." };
+  }
+  const { totpSecret } = account;
 
   if (!verifyTotp(secret, code)) {
     return { error: "Der Code stimmt nicht. Prüfe die Uhrzeit deines Geräts." };
   }
+  if (!(await claimTotp(user.id, code))) return { error: SECOND_FACTOR_ERROR.verwendet };
 
   const { plain, stored } = generateRecoveryCodes();
 
-  await db
-    .update(staff)
-    .set({
-      totpEnabled: true,
-      totpConfirmedAt: new Date(),
-      mfaRecoveryCodes: stored,
-      updatedAt: new Date(),
-    })
-    .where(eq(staff.id, user.id));
+  const enabled = await db.transaction(async (tx) => {
+    const updated = await tx
+      .update(staff)
+      .set({
+        totpEnabled: true,
+        totpConfirmedAt: new Date(),
+        mfaRecoveryCodes: stored,
+        updatedAt: new Date(),
+      })
+      // Nur für genau das Geheimnis, das eben bestätigt wurde.
+      .where(
+        and(eq(staff.id, user.id), eq(staff.totpEnabled, false), eq(staff.totpSecret, totpSecret)),
+      )
+      .returning({ id: staff.id });
+    // Bisher genügte überall das Passwort. Kein Browser soll aus dieser Zeit
+    // als gemerkt gelten und den Code überspringen.
+    await tx.delete(trustedBrowsers).where(eq(trustedBrowsers.staffId, user.id));
+    return updated.length > 0;
+  });
+  if (!enabled) return { error: "Die Einrichtung wurde neu gestartet. Bitte von vorne beginnen." };
 
   await record("konto.mfa-eingerichtet", { id: user.id, label: user.name });
+  notifyAccountChange(user, "mfa-eingerichtet");
   revalidatePath("/team/konto");
 
   return { codes: plain };
@@ -211,21 +252,12 @@ export async function disableMfaAction(
 ): Promise<AccountState> {
   const user = await requireUser();
 
-  const verdict = await consume(`mfa-deaktivieren:${user.id}`, 10, 600);
-  if (!verdict.ok) return { error: "Zu viele Versuche. Bitte in 10 Minuten erneut." };
-
   const parsed = disableSchema.safeParse({ code: formData.get("code") });
   if (!parsed.success) return { error: parsed.error.issues[0].message };
 
-  const [account] = await db
-    .select({ totpSecret: staff.totpSecret })
-    .from(staff)
-    .where(eq(staff.id, user.id))
-    .limit(1);
-
-  const secret = account?.totpSecret ? decryptSecret(account.totpSecret) : null;
-  if (!secret || !verifyTotp(secret, parsed.data.code)) {
-    return { error: "Der Code stimmt nicht." };
+  const checked = await checkSecondFactor(user, parsed.data.code, "konto");
+  if (checked !== "ok" && checked !== "wiederherstellungscode") {
+    return { error: SECOND_FACTOR_ERROR[checked] };
   }
 
   await db
@@ -244,6 +276,7 @@ export async function disableMfaAction(
   await forgetTrustedBrowsers(user.id);
 
   await record("konto.mfa-deaktiviert", { id: user.id, label: user.name });
+  notifyAccountChange(user, "mfa-deaktiviert");
   revalidatePath("/team/konto");
 
   return { ok: "MFA ist deaktiviert." };
@@ -266,23 +299,14 @@ export async function regenerateRecoveryCodesAction(
 ): Promise<RecoveryCodesState> {
   const user = await requireUser();
 
-  const verdict = await consume(`mfa-codes:${user.id}`, 5, 600);
-  if (!verdict.ok) return { error: "Zu viele Versuche. Bitte in 10 Minuten erneut." };
-
   const parsed = disableSchema.safeParse({ code: formData.get("code") });
   if (!parsed.success) return { error: parsed.error.issues[0].message };
 
-  const [account] = await db
-    .select({ totpSecret: staff.totpSecret, totpEnabled: staff.totpEnabled })
-    .from(staff)
-    .where(eq(staff.id, user.id))
-    .limit(1);
+  if (!user.totpEnabled) return { error: "MFA ist nicht eingerichtet." };
 
-  if (!account?.totpEnabled) return { error: "MFA ist nicht eingerichtet." };
-
-  const secret = account.totpSecret ? decryptSecret(account.totpSecret) : null;
-  if (!secret || !verifyTotp(secret, parsed.data.code)) {
-    return { error: "Der Code stimmt nicht." };
+  const checked = await checkSecondFactor(user, parsed.data.code, "konto");
+  if (checked !== "ok" && checked !== "wiederherstellungscode") {
+    return { error: SECOND_FACTOR_ERROR[checked] };
   }
 
   const { plain, stored } = generateRecoveryCodes();

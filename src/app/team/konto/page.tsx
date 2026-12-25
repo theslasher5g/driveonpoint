@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { requireUser } from "@/lib/auth/guard";
 import { ROLE_DESCRIPTION, ROLE_LABEL } from "@/lib/auth/permissions";
 import { countTrustedBrowsers } from "@/lib/auth/trusted-browser";
@@ -8,6 +9,8 @@ import { MfaSetup } from "@/components/mfa-setup";
 import { forgetBrowsersAction } from "./actions";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Mein Konto" };
 
 export default async function KontoPage({
   searchParams,
@@ -66,7 +69,14 @@ export default async function KontoPage({
 
           <div className="surface bg-paper p-6 md:p-7 lg:col-span-2">
             <h2 className="font-display text-xl font-bold mb-5">Kalender abonnieren</h2>
-            <CalendarSubscription url={feedUrl} />
+            {user.mustChangePassword ? (
+              <p className="text-slate max-w-[62ch]">
+                Dein persönlicher Kalender-Link erscheint hier, sobald du ein eigenes Passwort
+                gewählt hast.
+              </p>
+            ) : (
+              <CalendarSubscription url={feedUrl} />
+            )}
           </div>
         </div>
       </div>

@@ -36,11 +36,16 @@ export function StaffRow({
   isSelf,
 }: {
   person: Person;
-  offers: { id: string; name: string }[];
+  offers: { id: string; name: string; active: boolean }[];
   assigned: string[];
   isSelf: boolean;
 }) {
   const [resetState, resetAction] = useActionState(resetPasswordAction, EMPTY);
+  // Die Formulare in den Dialogen gibt es nur, solange sie offen sind. React
+  // setzt ein Formular nach dem Speichern auf seine Anfangswerte zurück, beim
+  // Auswahlfeld auf die Rolle vom ersten Laden — das nächste Speichern hätte
+  // die Änderung unbemerkt rückgängig gemacht. So beginnt jedes Öffnen mit
+  // dem, was gespeichert ist.
   const [offersOpen, setOffersOpen] = useState(false);
   const offersDialogRef = useRef<HTMLDialogElement>(null);
   const [roleOpen, setRoleOpen] = useState(false);
@@ -60,7 +65,9 @@ export function StaffRow({
     if (!roleOpen && dialog.open) dialog.close();
   }, [roleOpen]);
 
-  const assignedOffers = offers.filter((offer) => assigned.includes(offer.id));
+  const assignedOffers = offers.filter(
+    (offer) => offer.active && assigned.includes(offer.id),
+  );
 
   return (
     <article
@@ -188,44 +195,51 @@ export function StaffRow({
         onClose={() => setOffersOpen(false)}
         className="m-auto w-[min(26rem,calc(100vw-2rem))] rounded-[var(--radius-surface)] border border-deep/20 bg-paper p-0 backdrop:bg-deep/50"
       >
-        <form action={setLessonTypesAction} className="p-5 md:p-6">
-          <input type="hidden" name="id" value={person.id} />
-          <CloseOnSaved onSaved={() => setOffersOpen(false)} />
+        {offersOpen && (
+          <form action={setLessonTypesAction} className="p-5 md:p-6">
+            <input type="hidden" name="id" value={person.id} />
+            <CloseOnSaved onSaved={() => setOffersOpen(false)} />
 
-          <h2 className="font-display text-lg font-bold">Angebote von {person.name}</h2>
-          <p className="text-fine text-slate mt-1">
-            Nur angekreuzte Angebote erscheinen bei dieser Person als buchbar.
-          </p>
+            <h2 className="font-display text-lg font-bold">Angebote von {person.name}</h2>
+            <p className="text-fine text-slate mt-1">
+              Nur angekreuzte Angebote erscheinen bei dieser Person als buchbar.
+            </p>
 
-          <fieldset className="mt-4">
-            <legend className="sr-only">Angebote</legend>
-            <div className="flex flex-wrap gap-x-5 gap-y-2.5">
-              {offers.map((offer) => (
-                <label key={offer.id} className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    name="angebot"
-                    value={offer.id}
-                    defaultChecked={assigned.includes(offer.id)}
-                    className="w-4.5 h-4.5 accent-signal"
-                  />
-                  <span className="text-fine">{offer.name}</span>
-                </label>
-              ))}
+            <fieldset className="mt-4">
+              <legend className="sr-only">Angebote</legend>
+              <div className="flex flex-wrap gap-x-5 gap-y-2.5">
+                {offers.map((offer) => (
+                  <label key={offer.id} className="flex items-center gap-2 cursor-pointer">
+                    {/* Sagt der Aktion, was hier zur Wahl stand: nur das darf sie entziehen. */}
+                    <input type="hidden" name="gezeigt" value={offer.id} />
+                    <input
+                      type="checkbox"
+                      name="angebot"
+                      value={offer.id}
+                      defaultChecked={assigned.includes(offer.id)}
+                      className="w-4.5 h-4.5 accent-signal"
+                    />
+                    <span className="text-fine">
+                      {offer.name}
+                      {!offer.active && <span className="text-slate"> (nicht buchbar)</span>}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+
+            <div className="flex flex-wrap items-center gap-4 mt-6">
+              <OffersSaveButton />
+              <button
+                type="button"
+                onClick={() => setOffersOpen(false)}
+                className="text-fine font-semibold text-slate underline underline-offset-2"
+              >
+                Abbrechen
+              </button>
             </div>
-          </fieldset>
-
-          <div className="flex flex-wrap items-center gap-4 mt-6">
-            <OffersSaveButton />
-            <button
-              type="button"
-              onClick={() => setOffersOpen(false)}
-              className="text-fine font-semibold text-slate underline underline-offset-2"
-            >
-              Abbrechen
-            </button>
-          </div>
-        </form>
+          </form>
+        )}
       </dialog>
 
       <dialog
@@ -233,44 +247,46 @@ export function StaffRow({
         onClose={() => setRoleOpen(false)}
         className="m-auto w-[min(24rem,calc(100vw-2rem))] rounded-[var(--radius-surface)] border border-deep/20 bg-paper p-0 backdrop:bg-deep/50"
       >
-        <form action={updateRoleAction} className="p-5 md:p-6">
-          <input type="hidden" name="id" value={person.id} />
-          <CloseOnSaved onSaved={() => setRoleOpen(false)} />
+        {roleOpen && (
+          <form action={updateRoleAction} className="p-5 md:p-6">
+            <input type="hidden" name="id" value={person.id} />
+            <CloseOnSaved onSaved={() => setRoleOpen(false)} />
 
-          <h2 className="font-display text-lg font-bold">Rolle von {person.name}</h2>
-          <p className="text-fine text-slate mt-1">
-            Die Rolle entscheidet, was diese Person im Team-Bereich sehen und ändern darf.
-          </p>
+            <h2 className="font-display text-lg font-bold">Rolle von {person.name}</h2>
+            <p className="text-fine text-slate mt-1">
+              Die Rolle entscheidet, was diese Person im Team-Bereich sehen und ändern darf.
+            </p>
 
-          <div className="mt-4">
-            <label className="field-label" htmlFor={`rolle-${person.id}`}>
-              Rolle
-            </label>
-            <select
-              id={`rolle-${person.id}`}
-              name="rolle"
-              className="field"
-              defaultValue={person.role}
-            >
-              {staffRole.enumValues.map((role) => (
-                <option key={role} value={role}>
-                  {ROLE_LABEL[role]}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="mt-4">
+              <label className="field-label" htmlFor={`rolle-${person.id}`}>
+                Rolle
+              </label>
+              <select
+                id={`rolle-${person.id}`}
+                name="rolle"
+                className="field"
+                defaultValue={person.role}
+              >
+                {staffRole.enumValues.map((role) => (
+                  <option key={role} value={role}>
+                    {ROLE_LABEL[role]}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          <div className="flex flex-wrap items-center gap-4 mt-6">
-            <RoleSaveButton />
-            <button
-              type="button"
-              onClick={() => setRoleOpen(false)}
-              className="text-fine font-semibold text-slate underline underline-offset-2"
-            >
-              Abbrechen
-            </button>
-          </div>
-        </form>
+            <div className="flex flex-wrap items-center gap-4 mt-6">
+              <RoleSaveButton />
+              <button
+                type="button"
+                onClick={() => setRoleOpen(false)}
+                className="text-fine font-semibold text-slate underline underline-offset-2"
+              >
+                Abbrechen
+              </button>
+            </div>
+          </form>
+        )}
       </dialog>
     </article>
   );

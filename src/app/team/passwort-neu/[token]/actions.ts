@@ -3,6 +3,7 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { record } from "@/lib/audit";
+import { notifyAccountChange } from "@/lib/auth/account-mail";
 import { completePasswordReset } from "@/lib/auth/password-reset";
 import { blockedUntil, consume } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
@@ -27,7 +28,7 @@ export async function setNewPasswordAction(
   formData: FormData,
 ): Promise<NewPasswordState> {
   const ip = await clientIp();
-  if (await blockedUntil(ip)) {
+  if (await blockedUntil(ip, "anmeldung")) {
     return { error: "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut." };
   }
   const verdict = await consume(`passwort-reset-setzen:${ip}`, 10, 900);
@@ -46,5 +47,6 @@ export async function setNewPasswordAction(
   }
 
   await record("passwort.zurueckgesetzt", { id: done.staffId, label: done.name });
+  notifyAccountChange(done, "passwort-per-link");
   redirect("/team/anmelden?hinweis=passwort-neu");
 }

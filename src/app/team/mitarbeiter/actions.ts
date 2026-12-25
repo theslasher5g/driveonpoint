@@ -1,12 +1,14 @@
 "use server";
 
 import { randomBytes } from "node:crypto";
-import { and, count, eq, gt, inArray, isNotNull, ne, notInArray } from "drizzle-orm";
+import { and, count, eq, gt, inArray, lte, ne, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { record } from "@/lib/audit";
+import { notifyAccountChange } from "@/lib/auth/account-mail";
 import { assertPermission } from "@/lib/auth/guard";
+import { clearSecondFactorLimits } from "@/lib/auth/second-factor";
 import { destroyAllSessions, hashPassword, newCalendarToken } from "@/lib/auth/session";
 import { findSlots, occupiesTime } from "@/lib/booking";
 import { sendRebookRequest } from "@/lib/booking-mail";
@@ -21,9 +23,45 @@ import {
   staffLessonTypes,
   staffRole,
 } from "@/lib/db/schema";
+import { clearBucket } from "@/lib/rate-limit";
+import { lockStaff, type Tx } from "@/lib/staff-lock";
 import { zurichDay, zurichTime, zurichToInstant } from "@/lib/time";
 
-export type StaffState = { error?: string; ok?: string; password?: string };
+export type StaffState = {
+  error?: string;
+  ok?: string;
+  password?: string;
+  /** Eingaben nach einem Fehler, damit das Formular nicht leer dasteht. */
+  values?: { name: string; email: string; telefon: string; rolle: string };
+};
+
+/**
+ * Führt eine Änderung aus, die jemandem die Administration nimmt, und macht
+ * sie rückgängig, falls danach kein aktives Administrationskonto mehr da
+ * wäre — sonst käme niemand mehr an die Mitarbeiterverwaltung.
+ *
+ * Die Sperre reiht solche Änderungen hintereinander: zwei Personen, die sich
+ * im selben Moment gegenseitig herabstufen, sähen sonst beide noch die andere.
+ */
+async function keepingOneAdmin(change: (tx: Tx) => Promise<unknown>): Promise<boolean> {
+  try {
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext('letzte-administration'))`);
+      await change(tx);
+      const [remaining] = await tx
+        .select({ anzahl: count() })
+        .from(staff)
+        .where(and(eq(staff.role, "admin"), eq(staff.active, true)));
+      if ((remaining?.anzahl ?? 0) === 0) throw new NoAdminLeft();
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof NoAdminLeft) return false;
+    throw error;
+  }
+}
+
+class NoAdminLeft extends Error {}
 
 /**
  * Erzeugt ein Startpasswort, das man am Telefon durchgeben kann.
@@ -55,6 +93,14 @@ export async function createStaffAction(
 ): Promise<StaffState> {
   const admin = await assertPermission("mitarbeiter.verwalten");
 
+  const text = (field: string) => String(formData.get(field) ?? "").slice(0, 200);
+  const values = {
+    name: text("name"),
+    email: text("email"),
+    telefon: text("telefon"),
+    rolle: text("rolle"),
+  };
+
   const parsed = createSchema.safeParse({
     name: formData.get("name"),
     email: formData.get("email"),
@@ -62,7 +108,7 @@ export async function createStaffAction(
     rolle: formData.get("rolle"),
   });
 
-  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  if (!parsed.success) return { error: parsed.error.issues[0].message, values };
   const input = parsed.data;
 
   const [existing] = await db
@@ -71,7 +117,7 @@ export async function createStaffAction(
     .where(eq(staff.email, input.email))
     .limit(1);
 
-  if (existing) return { error: "Für diese Mailadresse gibt es bereits ein Konto." };
+  if (existing) return { error: "Für diese Mailadresse gibt es bereits ein Konto.", values };
 
   const password = temporaryPassword();
 
@@ -115,10 +161,13 @@ export async function updateRoleAction(formData: FormData): Promise<void> {
   // selbst die Rechte und niemand kann sie zurückgeben.
   if (id === admin.id) return;
 
-  await db
-    .update(staff)
-    .set({ role: role as (typeof staffRole.enumValues)[number], updatedAt: new Date() })
-    .where(eq(staff.id, id));
+  const done = await keepingOneAdmin((tx) =>
+    tx
+      .update(staff)
+      .set({ role: role as (typeof staffRole.enumValues)[number], updatedAt: new Date() })
+      .where(eq(staff.id, id)),
+  );
+  if (!done) redirect("/team/mitarbeiter?fehler=administration-noetig");
 
   await record("mitarbeiter.rolle-geaendert", { id: admin.id, label: admin.name }, { id, rolle: role });
   revalidatePath("/team/mitarbeiter");
@@ -133,18 +182,19 @@ export async function toggleActiveAction(formData: FormData): Promise<void> {
 
   const activate = formData.get("aktiv") === "ja";
 
-  if (!activate) {
-    // Das letzte aktive Administrationskonto darf nicht abgeschaltet werden,
-    // sonst kommt niemand mehr an die Mitarbeiterverwaltung.
-    const [remaining] = await db
-      .select({ anzahl: count() })
-      .from(staff)
-      .where(and(eq(staff.role, "admin"), eq(staff.active, true), ne(staff.id, id)));
-
-    if ((remaining?.anzahl ?? 0) === 0) return;
-  }
-
-  await db.update(staff).set({ active: activate, updatedAt: new Date() }).where(eq(staff.id, id));
+  const done = await keepingOneAdmin((tx) =>
+    tx
+      .update(staff)
+      .set({
+        active: activate,
+        // Der Kalender-Link funktioniert ohne Anmeldung und lebte nach einer
+        // Wiederfreigabe sonst einfach weiter.
+        ...(activate ? {} : { calendarToken: newCalendarToken() }),
+        updatedAt: new Date(),
+      })
+      .where(eq(staff.id, id)),
+  );
+  if (!done) redirect("/team/mitarbeiter?fehler=administration-noetig");
 
   // Ein deaktiviertes Konto muss sofort draussen sein, nicht erst, wenn
   // die Sitzung von selbst abläuft.
@@ -162,9 +212,14 @@ export async function resetPasswordAction(
 
   const id = String(formData.get("id") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return { error: "Unbekanntes Konto." };
+  // Das eigene Passwort nur mit dem bisherigen: sonst machte sich jemand mit
+  // einer offenen Administrationssitzung das Konto dauerhaft zu eigen.
+  if (id === admin.id) {
+    return { error: "Das eigene Passwort änderst du unter „Mein Konto“." };
+  }
 
   const [person] = await db
-    .select({ name: staff.name })
+    .select({ name: staff.name, email: staff.email })
     .from(staff)
     .where(eq(staff.id, id))
     .limit(1);
@@ -177,12 +232,16 @@ export async function resetPasswordAction(
     .set({
       passwordHash: await hashPassword(password),
       mustChangePassword: true,
+      calendarToken: newCalendarToken(),
       updatedAt: new Date(),
     })
     .where(eq(staff.id, id));
 
   await destroyAllSessions(id);
+  // Fehlversuche mit dem alten Passwort sollen die Person nicht aufhalten.
+  await clearBucket(`login-konto:${person.email}`);
   await record("mitarbeiter.passwort-zurueckgesetzt", { id: admin.id, label: admin.name }, { id });
+  notifyAccountChange(person, "passwort-durch-administration");
   revalidatePath("/team/mitarbeiter");
 
   return { ok: `Neues Startpasswort für ${person.name}:`, password };
@@ -194,18 +253,30 @@ export async function setLessonTypesAction(formData: FormData): Promise<void> {
   const id = String(formData.get("id") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return;
 
-  const chosen = formData
-    .getAll("angebot")
-    .map(String)
-    .filter((value) => /^[0-9a-f-]{36}$/i.test(value));
+  const ids = (field: string) =>
+    formData
+      .getAll(field)
+      .map(String)
+      .filter((value) => /^[0-9a-f-]{36}$/i.test(value));
+  const chosen = ids("angebot");
+  // Entzogen wird nur, was im Formular stand und abgewählt wurde. „Nicht
+  // angekreuzt“ allein genügt nicht: ein Angebot, das inzwischen dazukam oder
+  // gar nicht angezeigt wurde, verlöre sonst Zuteilung und Verfügbarkeit.
+  const removed = ids("gezeigt").filter((value) => !chosen.includes(value));
 
   await db.transaction(async (tx) => {
-    await tx.delete(staffLessonTypes).where(eq(staffLessonTypes.staffId, id));
+    // Keine Buchung soll zwischen Prüfung und Aufräumen dazukommen.
+    await lockStaff(tx, [id]);
     if (chosen.length > 0) {
       await tx
         .insert(staffLessonTypes)
-        .values(chosen.map((lessonTypeId) => ({ staffId: id, lessonTypeId })));
+        .values(chosen.map((lessonTypeId) => ({ staffId: id, lessonTypeId })))
+        .onConflictDoNothing();
     }
+    if (removed.length === 0) return;
+    await tx
+      .delete(staffLessonTypes)
+      .where(and(eq(staffLessonTypes.staffId, id), inArray(staffLessonTypes.lessonTypeId, removed)));
 
     // Zeiten für Angebote, die der Person nicht mehr zugeteilt sind, mit
     // wegräumen. Sonst blieben sie unsichtbar in der Datenbank liegen: die
@@ -218,7 +289,7 @@ export async function setLessonTypesAction(formData: FormData): Promise<void> {
       .where(
         and(
           eq(availabilityRules.staffId, id),
-          chosen.length > 0 ? notInArray(availabilityRules.lessonTypeId, chosen) : undefined,
+          inArray(availabilityRules.lessonTypeId, removed),
         ),
       );
     // Kursserien: Termine mit Anmeldungen bleiben als einzelne Daten stehen
@@ -241,8 +312,7 @@ export async function setLessonTypesAction(formData: FormData): Promise<void> {
       .where(
         and(
           eq(availabilityExceptions.staffId, id),
-          isNotNull(availabilityExceptions.lessonTypeId),
-          chosen.length > 0 ? notInArray(availabilityExceptions.lessonTypeId, chosen) : undefined,
+          inArray(availabilityExceptions.lessonTypeId, removed),
         ),
       );
 
@@ -252,7 +322,7 @@ export async function setLessonTypesAction(formData: FormData): Promise<void> {
     const booked = await tx
       .select({ lessonTypeId: bookings.lessonTypeId, startsAt: bookings.startsAt })
       .from(bookings)
-      .where(and(eq(bookings.staffId, id), occupiesTime(), gt(bookings.startsAt, new Date())));
+      .where(and(eq(bookings.staffId, id), occupiesTime(), stillAhead(new Date())));
     const bookedKeys = new Set(booked.map((row) => `${row.lessonTypeId}|${row.startsAt.toISOString()}`));
     const removable = stale
       .filter(
@@ -286,45 +356,211 @@ export async function resetMfaAction(formData: FormData): Promise<void> {
 
   const id = String(formData.get("id") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return;
+  // Eigenes MFA nur unter „Mein Konto“, mit Code: eine offene Sitzung allein
+  // darf den zweiten Faktor nicht abwerfen können.
+  if (id === admin.id) return;
 
-  await db
+  const [person] = await db
     .update(staff)
     .set({
       totpEnabled: false,
       totpSecret: null,
       totpConfirmedAt: null,
       mfaRecoveryCodes: null,
+      calendarToken: newCalendarToken(),
       updatedAt: new Date(),
     })
-    .where(eq(staff.id, id));
+    .where(eq(staff.id, id))
+    .returning({ name: staff.name, email: staff.email });
+  if (!person) return;
 
   await destroyAllSessions(id);
+  await clearSecondFactorLimits(id);
   await record("mitarbeiter.mfa-zurueckgesetzt", { id: admin.id, label: admin.name }, { id });
+  notifyAccountChange(person, "mfa-durch-administration");
   revalidatePath("/team/mitarbeiter");
 }
 
+/** Beginnt noch — oder ist ein Kurs, dessen 2. Kurstag noch kommt. */
+function stillAhead(now: Date) {
+  return or(gt(bookings.startsAt, now), gt(bookings.secondStartsAt, now));
+}
+
+type Session = {
+  lessonType: typeof lessonTypes.$inferSelect | undefined;
+  startsAt: Date;
+  endsAt: Date;
+  secondStartsAt: Date | null;
+  secondEndsAt: Date | null;
+  bookingIds: string[];
+};
+
 /**
- * Sucht unter den verbleibenden aktiven Mitarbeitenden jemanden, der eine
- * bestimmte Lektion zur bestimmten Zeit übernehmen kann — dieselbe Prüfung
- * wie beim Verschieben eines Termins, nur über alle in Frage kommenden
- * Personen statt einer einzigen.
+ * Die künftigen Termine einer Person. Nach Angebot und exakter Startzeit
+ * gruppiert: Das fasst die Anmeldungen eines Gruppenkurses zu einer Sitzung
+ * zusammen.
  */
-async function findReplacementStaff(
-  lessonType: typeof lessonTypes.$inferSelect,
-  day: string,
-  time: string,
-  neededSeats: number,
-): Promise<string | null> {
-  const broad = await findSlots({ lessonType, fromDay: day, days: 1 });
-  const candidateIds = broad.find((slot) => slot.day === day && slot.time === time)?.staffIds ?? [];
+async function openSessions(staffId: string): Promise<Session[]> {
+  const now = new Date();
+  const [open, offers] = await Promise.all([
+    db
+      .select({
+        id: bookings.id,
+        startsAt: bookings.startsAt,
+        endsAt: bookings.endsAt,
+        secondStartsAt: bookings.secondStartsAt,
+        secondEndsAt: bookings.secondEndsAt,
+        lessonTypeId: bookings.lessonTypeId,
+      })
+      .from(bookings)
+      .where(and(eq(bookings.staffId, staffId), occupiesTime(now), gt(bookings.startsAt, now))),
+    db.select().from(lessonTypes),
+  ]);
+  const offerById = new Map(offers.map((offer) => [offer.id, offer]));
 
-  for (const candidateId of candidateIds) {
-    const specific = await findSlots({ lessonType, fromDay: day, days: 1, staffId: candidateId });
-    const slot = specific.find((entry) => entry.day === day && entry.time === time);
-    if (slot && slot.seatsLeft >= neededSeats) return candidateId;
+  const sessions = new Map<string, Session>();
+  for (const { id, lessonTypeId, ...times } of open) {
+    const key = `${lessonTypeId}@${times.startsAt.toISOString()}`;
+    const session = sessions.get(key) ?? {
+      lessonType: lessonTypeId ? offerById.get(lessonTypeId) : undefined,
+      ...times,
+      bookingIds: [],
+    };
+    session.bookingIds.push(id);
+    sessions.set(key, session);
   }
+  return [...sessions.values()];
+}
 
-  return null;
+/**
+ * Kann diese Person die Sitzung genau so übernehmen, wie sie gebucht ist?
+ * Dieselbe Prüfung wie beim Buchen. Ohne Vorlaufzeit: die schützt vor
+ * kurzfristigen Online-Buchungen, dieser Termin steht ja schon.
+ */
+async function canTakeOver(tx: Tx, session: Session, staffId: string): Promise<boolean> {
+  const { lessonType, startsAt, endsAt } = session;
+  if (!lessonType) return false;
+  const isCourse = lessonType.capacity > 1;
+  const [slot] = await findSlots({
+    // Gebucht ist die Dauer von damals, auch wenn das Angebot inzwischen
+    // kürzer oder länger dauert.
+    lessonType: isCourse
+      ? lessonType
+      : { ...lessonType, durationMinutes: Math.round((endsAt.getTime() - startsAt.getTime()) / 60_000) },
+    fromDay: zurichDay(startsAt),
+    days: 1,
+    staffId,
+    onlyAt: startsAt,
+    ignoreLeadTime: true,
+    executor: tx,
+  });
+  if (!slot || slot.seatsLeft < session.bookingIds.length) return false;
+  // Bei einem Kurs gibt der Eintrag der Lehrperson Ende und 2. Kurstag vor.
+  // Weicht er ab, stünden die Angemeldeten am falschen Tag im Kursraum.
+  return (
+    !isCourse ||
+    (slot.endsAt.getTime() === endsAt.getTime() &&
+      slot.second?.startsAt.getTime() === session.secondStartsAt?.getTime() &&
+      slot.second?.endsAt.getTime() === session.secondEndsAt?.getTime())
+  );
+}
+
+/**
+ * Übergibt die Sitzung an die erste Person, die sie übernehmen kann, und
+ * liefert die Anzahl Termine — 0, wenn sich niemand findet.
+ *
+ * Geprüft wird unter derselben Sperre, unter der auch gebucht und verschoben
+ * wird: sonst könnte zwischen Prüfung und Übergabe jemand genau diese Zeit
+ * bei der neuen Person buchen. Umgehängt wird nur, was noch steht — eine eben
+ * abgesagte oder verschobene Buchung nicht.
+ */
+async function handOver(session: Session, fromStaffId: string): Promise<number> {
+  if (!session.lessonType) return 0;
+  const candidates = await db
+    .select({ id: staff.id })
+    .from(staff)
+    .innerJoin(staffLessonTypes, eq(staffLessonTypes.staffId, staff.id))
+    .where(
+      and(
+        eq(staff.active, true),
+        eq(staffLessonTypes.lessonTypeId, session.lessonType.id),
+        ne(staff.id, fromStaffId),
+      ),
+    );
+
+  for (const candidate of candidates) {
+    const moved = await db.transaction(async (tx) => {
+      await lockStaff(tx, [fromStaffId, candidate.id]);
+      if (!(await canTakeOver(tx, session, candidate.id))) return null;
+      return tx
+        .update(bookings)
+        .set({ staffId: candidate.id, updatedAt: new Date() })
+        .where(stillInSession(session, fromStaffId))
+        .returning({ id: bookings.id });
+    });
+    if (moved) return moved.length;
+  }
+  return 0;
+}
+
+function stillInSession(session: Session, staffId: string) {
+  return and(
+    inArray(bookings.id, session.bookingIds),
+    eq(bookings.staffId, staffId),
+    eq(bookings.startsAt, session.startsAt),
+    occupiesTime(),
+  );
+}
+
+/** Sagt die Sitzung ab und bittet die Kundschaft um einen neuen Termin. */
+async function cancelSession(session: Session, staffId: string): Promise<number> {
+  const now = new Date();
+  const cancelled = await db
+    .update(bookings)
+    .set({ status: "abgesagt", cancelledAt: now, cancelledBy: "fahrschule", updatedAt: now })
+    .where(stillInSession(session, staffId))
+    .returning({
+      reference: bookings.reference,
+      customerName: bookings.customerName,
+      customerEmail: bookings.customerEmail,
+    });
+
+  for (const entry of cancelled) {
+    if (!entry.customerEmail) continue;
+    try {
+      await sendRebookRequest({
+        to: entry.customerEmail,
+        name: entry.customerName ?? "",
+        reference: entry.reference,
+        lessonName: session.lessonType?.name ?? "Termin",
+        day: zurichDay(session.startsAt),
+        time: zurichTime(session.startsAt),
+      });
+    } catch (error) {
+      console.error("Mail zum ausgefallenen Termin konnte nicht versendet werden:", error);
+    }
+  }
+  return cancelled.length;
+}
+
+/**
+ * Löscht das Konto, sofern wirklich nichts mehr offen ist. Die Sperre hält
+ * Buchungen auf, die im selben Moment noch bei dieser Person landen wollen:
+ * sie stünden danach ohne Lehrperson da.
+ */
+async function deleteIfNothingOpen(staffId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await lockStaff(tx, [staffId]);
+    const now = new Date();
+    const [open] = await tx
+      .select({ id: bookings.id })
+      .from(bookings)
+      .where(and(eq(bookings.staffId, staffId), occupiesTime(now), stillAhead(now)))
+      .limit(1);
+    if (open) return false;
+    await tx.delete(staff).where(eq(staff.id, staffId));
+    return true;
+  });
 }
 
 /**
@@ -338,6 +574,10 @@ async function findReplacementStaff(
  * Anmeldungen — sonst stünde dieselbe Kursstunde bei zwei Lehrpersonen
  * gleichzeitig. Findet sich niemand, wird der Termin abgesagt und die
  * Kundschaft per Mail um einen neuen Termin gebeten.
+ *
+ * Mitten in einem Kurs über zwei Tage wird nicht gelöscht: die Angemeldeten
+ * haben den 1. Kurstag schon besucht, ein halber Kurs lässt sich weder
+ * übergeben noch einfach absagen. Bis zum 2. Kurstag hilft "Zugang abschalten".
  */
 export async function deleteStaffAction(formData: FormData): Promise<void> {
   const admin = await assertPermission("mitarbeiter.verwalten");
@@ -349,94 +589,36 @@ export async function deleteStaffAction(formData: FormData): Promise<void> {
   const [person] = await db.select().from(staff).where(eq(staff.id, id)).limit(1);
   if (!person) redirect("/team/mitarbeiter?fehler=unbekanntes-konto");
 
-  // Die letzte aktive Administration darf nicht verschwinden, sonst kommt
-  // niemand mehr an die Mitarbeiterverwaltung heran.
-  const [remaining] = await db
-    .select({ anzahl: count() })
-    .from(staff)
-    .where(and(eq(staff.role, "admin"), eq(staff.active, true), ne(staff.id, id)));
-  if (person.role === "admin" && (remaining?.anzahl ?? 0) === 0) {
-    redirect("/team/mitarbeiter?fehler=letzte-administration");
-  }
+  if (await hasHalfFinishedCourse(id)) redirect("/team/mitarbeiter?fehler=kurs-laeuft");
 
   // Sofort abschalten, damit die Suche nach Ersatz diese Person nicht mehr
   // selbst als Kandidatin findet und sich niemand mehr anmelden kann,
   // während die Termine umgehängt werden.
-  await db.update(staff).set({ active: false, updatedAt: new Date() }).where(eq(staff.id, id));
+  const done = await keepingOneAdmin((tx) =>
+    tx
+      .update(staff)
+      .set({ active: false, calendarToken: newCalendarToken(), updatedAt: new Date() })
+      .where(eq(staff.id, id)),
+  );
+  if (!done) redirect("/team/mitarbeiter?fehler=letzte-administration");
   await destroyAllSessions(id);
-
-  const now = new Date();
-  const [openBookings, offerRows] = await Promise.all([
-    db
-      .select({
-        id: bookings.id,
-        reference: bookings.reference,
-        startsAt: bookings.startsAt,
-        lessonTypeId: bookings.lessonTypeId,
-        customerName: bookings.customerName,
-        customerEmail: bookings.customerEmail,
-      })
-      .from(bookings)
-      .where(and(eq(bookings.staffId, id), occupiesTime(now), gt(bookings.startsAt, now))),
-    db.select().from(lessonTypes),
-  ]);
-
-  const offerById = new Map(offerRows.map((offer) => [offer.id, offer]));
-
-  // Nach Angebot und exakter Startzeit gruppiert: Das fasst die Anmeldungen
-  // eines Gruppenkurses zu einer Sitzung zusammen.
-  const sessions = new Map<string, typeof openBookings>();
-  for (const entry of openBookings) {
-    const key = `${entry.lessonTypeId}@${entry.startsAt.toISOString()}`;
-    const group = sessions.get(key) ?? [];
-    group.push(entry);
-    sessions.set(key, group);
-  }
 
   let uebergeben = 0;
   let abgesagt = 0;
 
-  for (const group of sessions.values()) {
-    const lessonType = group[0].lessonTypeId ? offerById.get(group[0].lessonTypeId) : undefined;
-    const day = zurichDay(group[0].startsAt);
-    const time = zurichTime(group[0].startsAt);
-
-    const replacementId =
-      lessonType && (await findReplacementStaff(lessonType, day, time, group.length));
-
-    if (replacementId) {
-      await db
-        .update(bookings)
-        .set({ staffId: replacementId, updatedAt: now })
-        .where(inArray(bookings.id, group.map((entry) => entry.id)));
-      uebergeben += group.length;
-      continue;
+  // Mehrere Durchgänge: während des ersten kann noch eine Buchung eingehen,
+  // deren Seite vor dem Abschalten geladen wurde.
+  let deleted = false;
+  for (let round = 0; round < 5 && !deleted; round += 1) {
+    for (const session of await openSessions(id)) {
+      const moved = await handOver(session, id);
+      uebergeben += moved;
+      if (moved === 0) abgesagt += await cancelSession(session, id);
     }
-
-    await db
-      .update(bookings)
-      .set({ status: "abgesagt", cancelledAt: now, cancelledBy: "fahrschule", updatedAt: now })
-      .where(inArray(bookings.id, group.map((entry) => entry.id)));
-    abgesagt += group.length;
-
-    for (const entry of group) {
-      if (!entry.customerEmail) continue;
-      try {
-        await sendRebookRequest({
-          to: entry.customerEmail,
-          name: entry.customerName ?? "",
-          reference: entry.reference,
-          lessonName: lessonType?.name ?? "Termin",
-          day,
-          time,
-        });
-      } catch (error) {
-        console.error("Mail zum ausgefallenen Termin konnte nicht versendet werden:", error);
-      }
-    }
+    deleted = await deleteIfNothingOpen(id);
   }
-
-  await db.delete(staff).where(eq(staff.id, id));
+  // Das Konto ist dann abgeschaltet, die übrigen Termine stehen noch.
+  if (!deleted) redirect("/team/mitarbeiter?fehler=termine-offen");
 
   await record("mitarbeiter.geloescht", { id: admin.id, label: admin.name }, {
     geloescht: person.name,
@@ -451,4 +633,21 @@ export async function deleteStaffAction(formData: FormData): Promise<void> {
   redirect(
     `/team/mitarbeiter?geloescht=${encodeURIComponent(person.name)}&uebergeben=${uebergeben}&abgesagt=${abgesagt}`,
   );
+}
+
+async function hasHalfFinishedCourse(staffId: string): Promise<boolean> {
+  const now = new Date();
+  const [row] = await db
+    .select({ id: bookings.id })
+    .from(bookings)
+    .where(
+      and(
+        eq(bookings.staffId, staffId),
+        occupiesTime(now),
+        lte(bookings.startsAt, now),
+        gt(bookings.secondEndsAt, now),
+      ),
+    )
+    .limit(1);
+  return !!row;
 }

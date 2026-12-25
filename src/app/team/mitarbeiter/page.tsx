@@ -1,4 +1,5 @@
-import { asc, eq } from "drizzle-orm";
+import type { Metadata } from "next";
+import { asc, desc } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
 import { ROLE_DESCRIPTION, ROLE_LABEL } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
@@ -8,10 +9,18 @@ import { StaffRow } from "@/components/staff-row";
 
 export const dynamic = "force-dynamic";
 
+export const metadata: Metadata = { title: "Mitarbeitende" };
+
 const FEHLER: Record<string, string> = {
   "unbekanntes-konto": "Dieses Konto gibt es nicht mehr.",
   "eigenes-konto": "Das eigene Konto lässt sich nicht löschen.",
   "letzte-administration": "Das letzte Administrationskonto lässt sich nicht löschen.",
+  "administration-noetig":
+    "Nicht geändert: Mindestens ein aktives Konto mit der Rolle Administration muss bleiben.",
+  "kurs-laeuft":
+    "Diese Person steckt mitten in einem Kurs über zwei Tage, der 2. Kurstag kommt noch. Lösche das Konto danach — bis dahin kannst du den Zugang abschalten.",
+  "termine-offen":
+    "Während des Löschens sind neue Termine eingegangen. Der Zugang ist abgeschaltet; bitte lösche das Konto noch einmal.",
 };
 
 type Params = Promise<{
@@ -39,11 +48,12 @@ export default async function MitarbeiterPage({ searchParams }: { searchParams: 
       })
       .from(staff)
       .orderBy(asc(staff.active), asc(staff.name)),
+    // Auch pausierte Angebote: sie bleiben zugeteilt und sollen nach der
+    // Pause mit denselben Personen und Zeiten weiterlaufen.
     db
-      .select({ id: lessonTypes.id, name: lessonTypes.name })
+      .select({ id: lessonTypes.id, name: lessonTypes.name, active: lessonTypes.active })
       .from(lessonTypes)
-      .where(eq(lessonTypes.active, true))
-      .orderBy(asc(lessonTypes.sortOrder)),
+      .orderBy(desc(lessonTypes.active), asc(lessonTypes.sortOrder)),
     db.select().from(staffLessonTypes),
   ]);
 

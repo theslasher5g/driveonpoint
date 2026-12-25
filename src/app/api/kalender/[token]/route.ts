@@ -43,12 +43,19 @@ export async function GET(
   }
 
   const [owner] = await db
-    .select({ id: staff.id, name: staff.name, active: staff.active })
+    .select({
+      id: staff.id,
+      name: staff.name,
+      active: staff.active,
+      mustChangePassword: staff.mustChangePassword,
+    })
     .from(staff)
     .where(eq(staff.calendarToken, raw))
     .limit(1);
 
-  if (!owner || !owner.active) {
+  // Solange nur das Startpasswort gilt, bleibt wie im Team-Bereich alles zu:
+  // „Mein Konto“ liesse sich damit öffnen und der Link dort abschreiben.
+  if (!owner || !owner.active || owner.mustChangePassword) {
     return new Response("Nicht gefunden", { status: 404 });
   }
 

@@ -5,7 +5,10 @@ import { db } from "./db";
 import { ipBlocks, rateLimitHits } from "./db/schema";
 import { env } from "./env";
 
-export type RateVerdict = { ok: true } | { ok: false; retryAfterSeconds: number };
+/** `used`: der wievielte Treffer im Zeitfenster dieser war. */
+export type RateVerdict =
+  | { ok: true; used: number }
+  | { ok: false; retryAfterSeconds: number };
 
 /**
  * Wofür eine Sperre gilt. Getrennt, weil eine ausgelöste Formularfalle im
@@ -67,28 +70,28 @@ export async function consume(
       .from(rateLimitHits)
       .where(and(eq(rateLimitHits.bucket, bucket), gt(rateLimitHits.occurredAt, since)));
 
-    if ((existing?.hits ?? 0) + amount > limit) {
+    const used = (existing?.hits ?? 0) + amount;
+    if (used > limit) {
       return { ok: false, retryAfterSeconds: windowSeconds };
     }
 
     await tx.insert(rateLimitHits).values(Array.from({ length: amount }, () => ({ bucket })));
-    return { ok: true };
+    return { ok: true, used };
   });
 }
 
-/** Trägt einen Treffer ein, ohne eine Obergrenze zu prüfen. */
-export async function hit(bucket: string): Promise<void> {
-  await db.insert(rateLimitHits).values({ bucket: bucketKey(bucket) });
-}
-
-/** Zählt die Treffer, ohne einen neuen einzutragen. */
-export async function currentHits(bucket: string, windowSeconds: number): Promise<number> {
-  const since = new Date(Date.now() - windowSeconds * 1000);
-  const [row] = await db
-    .select({ hits: count() })
-    .from(rateLimitHits)
-    .where(and(eq(rateLimitHits.bucket, bucketKey(bucket)), gt(rateLimitHits.occurredAt, since)));
-  return row?.hits ?? 0;
+/**
+ * Gibt einen mit consume() beanspruchten Treffer zurück — für Zähler, die nur
+ * Fehlversuche zählen sollen: beansprucht wird vor der Prüfung (sonst laufen
+ * gleichzeitige Anfragen durch), zurückgegeben, wenn der Versuch gelang.
+ */
+export async function refund(rawBucket: string): Promise<void> {
+  const bucket = bucketKey(rawBucket);
+  await db.execute(sql`
+    delete from ${rateLimitHits} where id = (
+      select id from ${rateLimitHits} where bucket = ${bucket}
+      order by occurred_at desc limit 1 for update skip locked
+    )`);
 }
 
 export async function clearBucket(bucket: string): Promise<void> {

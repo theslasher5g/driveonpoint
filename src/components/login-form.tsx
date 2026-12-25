@@ -29,6 +29,7 @@ export function LoginForm() {
           inputMode="email"
           autoComplete="username"
           className="field"
+          defaultValue={state.email}
           required
         />
       </div>

@@ -48,6 +48,7 @@ export function RequestResetForm() {
           inputMode="email"
           autoComplete="username"
           className="field"
+          defaultValue={state.email}
           required
           autoFocus
         />

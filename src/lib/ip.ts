@@ -44,13 +44,26 @@ export function normaliseIp(raw: string): string {
  */
 export function networkKey(ip: string): string {
   if (!ip.includes(":")) return ip;
-  const [head, tail] = ip.toLowerCase().split("::");
+  return `${ipv6Groups(ip).slice(0, 4).join(":")}::/64`;
+}
+
+/**
+ * Gröberer Schlüssel für zusätzliche Obergrenzen: bei IPv6 das /48-Netz.
+ * Viele Anbieter und Tunneldienste teilen einem einzelnen Kunden ein ganzes
+ * /48 zu, also 65'536 verschiedene /64-Netze. IPv4 bleibt unverändert.
+ * Nimmt eine Adresse oder den bereits gekürzten Schlüssel aus networkKey().
+ */
+export function wideNetworkKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  return `${ipv6Groups(ip).slice(0, 3).join(":")}::/48`;
+}
+
+/** Die acht Gruppen einer IPv6-Adresse, "::" ausgeschrieben, ohne führende Nullen. */
+function ipv6Groups(ip: string): string[] {
+  const [head, tail] = ip.toLowerCase().replace(/\/\d+$/, "").split("::");
   const front = head ? head.split(":") : [];
-  const back = tail !== undefined && tail ? tail.split(":") : [];
+  const back = tail ? tail.split(":") : [];
   const groups =
     tail === undefined ? front : [...front, ...Array(Math.max(0, 8 - front.length - back.length)).fill("0"), ...back];
-  return `${groups
-    .slice(0, 4)
-    .map((group) => group.replace(/^0+(?=.)/, "") || "0")
-    .join(":")}::/64`;
+  return groups.map((group) => group.replace(/^0+(?=.)/, "") || "0");
 }

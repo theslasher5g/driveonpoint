@@ -33,26 +33,47 @@ export function CreateStaffForm() {
           <label className="field-label" htmlFor="neu-name">
             Vor- und Nachname
           </label>
-          <input id="neu-name" name="name" className="field" required />
+          <input id="neu-name" name="name" className="field" defaultValue={state.values?.name} required />
         </div>
         <div>
           <label className="field-label" htmlFor="neu-email">
             Mailadresse
           </label>
-          <input id="neu-email" name="email" type="email" className="field" required />
+          <input
+            id="neu-email"
+            name="email"
+            type="email"
+            className="field"
+            defaultValue={state.values?.email}
+            required
+          />
           <p className="field-hint">Damit meldet sich die Person an.</p>
         </div>
         <div>
           <label className="field-label" htmlFor="neu-telefon">
             Telefon <span className="font-normal text-slate">(freiwillig)</span>
           </label>
-          <input id="neu-telefon" name="telefon" type="tel" className="field" />
+          <input
+            id="neu-telefon"
+            name="telefon"
+            type="tel"
+            className="field"
+            defaultValue={state.values?.telefon}
+          />
         </div>
         <div>
           <label className="field-label" htmlFor="neu-rolle">
             Rolle
           </label>
-          <select id="neu-rolle" name="rolle" className="field" defaultValue="bearbeiter">
+          {/* Der key ist nötig: ein bestehendes Auswahlfeld übernimmt einen
+              neuen Anfangswert nicht und spränge nach einem Fehler zurück. */}
+          <select
+            key={state.values?.rolle}
+            id="neu-rolle"
+            name="rolle"
+            className="field"
+            defaultValue={state.values?.rolle ?? "bearbeiter"}
+          >
             {staffRole.enumValues.map((role) => (
               <option key={role} value={role}>
                 {ROLE_LABEL[role]}

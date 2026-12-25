@@ -7,7 +7,8 @@ import { passwordResets, staff, staffSessions, trustedBrowsers } from "../db/sch
 import { env } from "../env";
 import { escapeHtml, mailLayout, sendMail } from "../mail";
 import { site } from "../site";
-import { hashPassword } from "./session";
+import { clearBucket } from "../rate-limit";
+import { hashPassword, newCalendarToken } from "./session";
 
 /**
  * Passwort vergessen: ein Link per Mail, der eine Stunde und einmal gilt.
@@ -16,7 +17,8 @@ import { hashPassword } from "./session";
  *   ein Konto gibt, verrät die Seite nicht.
  * - In der Datenbank liegt nur der Hash des Tokens.
  * - Ein neuer Link entwertet die älteren derselben Person.
- * - Nach dem Zurücksetzen sind alle Sitzungen und gemerkten Browser weg.
+ * - Nach dem Zurücksetzen sind alle Sitzungen und gemerkten Browser weg,
+ *   und der Kalender-Link ist erneuert.
  *   MFA bleibt: wer es eingerichtet hat, braucht beim Anmelden weiterhin
  *   den Code. Ein Postfach allein reicht also nicht, um ein Konto mit MFA
  *   zu übernehmen.
@@ -94,11 +96,11 @@ export async function resetTarget(token: string): Promise<{ staffId: string; nam
 export async function completePasswordReset(
   token: string,
   password: string,
-): Promise<{ staffId: string; name: string } | null> {
+): Promise<{ staffId: string; name: string; email: string } | null> {
   if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) return null;
   const passwordHash = await hashPassword(password);
 
-  return db.transaction(async (tx) => {
+  const done = await db.transaction(async (tx) => {
     const [used] = await tx
       .delete(passwordResets)
       .where(and(eq(passwordResets.tokenHash, digest(token)), gt(passwordResets.expiresAt, new Date())))
@@ -107,9 +109,16 @@ export async function completePasswordReset(
 
     const [account] = await tx
       .update(staff)
-      .set({ passwordHash, mustChangePassword: false, updatedAt: new Date() })
+      // Der Kalender-Link zeigt Termine samt Telefonnummern der Kundschaft,
+      // ganz ohne Anmeldung: wer im Konto war, hätte ihn sonst weiterhin.
+      .set({
+        passwordHash,
+        mustChangePassword: false,
+        calendarToken: newCalendarToken(),
+        updatedAt: new Date(),
+      })
       .where(and(eq(staff.id, used.staffId), eq(staff.active, true)))
-      .returning({ id: staff.id, name: staff.name });
+      .returning({ id: staff.id, name: staff.name, email: staff.email });
     if (!account) return null;
 
     // Wer das alte Passwort kannte, ist damit überall draussen, auch auf
@@ -117,6 +126,10 @@ export async function completePasswordReset(
     await tx.delete(passwordResets).where(eq(passwordResets.staffId, account.id));
     await tx.delete(staffSessions).where(eq(staffSessions.staffId, account.id));
     await tx.delete(trustedBrowsers).where(eq(trustedBrowsers.staffId, account.id));
-    return { staffId: account.id, name: account.name };
+    return { staffId: account.id, name: account.name, email: account.email };
   });
+
+  // Fehlversuche mit dem alten Passwort sollen die Person nicht aufhalten.
+  if (done) await clearBucket(`login-konto:${done.email}`);
+  return done;
 }

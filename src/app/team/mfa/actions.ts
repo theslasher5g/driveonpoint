@@ -5,15 +5,19 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { record } from "@/lib/audit";
 import { clearMfaChallenge, readMfaChallenge } from "@/lib/auth/mfa-session";
+import { checkSecondFactor, SECOND_FACTOR_ERROR } from "@/lib/auth/second-factor";
 import { createSession } from "@/lib/auth/session";
 import { trustThisBrowser } from "@/lib/auth/trusted-browser";
-import { consumeRecoveryCode, decryptSecret, verifyTotp } from "@/lib/auth/totp";
 import { db } from "@/lib/db";
 import { staff } from "@/lib/db/schema";
-import { blockIp, blockedUntil, consume } from "@/lib/rate-limit";
+import { blockIp, blockedUntil, clearBucket, consume, refund } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 
-export type MfaChallengeState = { error?: string };
+export type MfaChallengeState = {
+  error?: string;
+  /** Häkchen „Browser merken“, damit es nach einem Tippfehler gesetzt bleibt. */
+  remember?: boolean;
+};
 
 const MAX_ATTEMPTS = 6;
 const WINDOW_SECONDS = 600;
@@ -23,103 +27,72 @@ export async function verifyMfaAction(
   formData: FormData,
 ): Promise<MfaChallengeState> {
   const ip = await clientIp();
+  const wantsRemember = formData.get("merken") === "ja";
+  const fail = (error: string): MfaChallengeState => ({ error, remember: wantsRemember });
 
-  if (await blockedUntil(ip)) {
-    return { error: "Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut." };
+  if (await blockedUntil(ip, "anmeldung")) {
+    return fail("Von dieser Verbindung kamen zu viele Anfragen. Bitte später erneut.");
   }
 
   const pending = await readMfaChallenge();
   if (!pending) {
-    redirect("/team/anmelden?fehler=mfa-abgelaufen");
-  }
-
-  // Begrenzt sowohl je Verbindung als auch je Konto — ein sechsstelliger
-  // Code hat nur eine Million Möglichkeiten, das Durchprobieren muss also
-  // hart gebremst werden, härter als beim Passwort selbst.
-  const verdict = await consume(`mfa:${ip}`, MAX_ATTEMPTS, WINDOW_SECONDS);
-  const accountVerdict = await consume(`mfa-konto:${pending.staffId}`, MAX_ATTEMPTS, WINDOW_SECONDS);
-  if (!verdict.ok || !accountVerdict.ok) {
-    await blockIp(ip, 15, "Zu viele MFA-Versuche");
-    await record("anmeldung.mfa-gesperrt", { label: "System" }, { staffId: pending.staffId });
-    return { error: "Zu viele Versuche. Bitte in 15 Minuten erneut." };
-  }
-
-  const [account] = await db
-    .select({
-      id: staff.id,
-      name: staff.name,
-      active: staff.active,
-      mustChangePassword: staff.mustChangePassword,
-      totpEnabled: staff.totpEnabled,
-      totpSecret: staff.totpSecret,
-      mfaRecoveryCodes: staff.mfaRecoveryCodes,
-    })
-    .from(staff)
-    .where(eq(staff.id, pending.staffId))
-    .limit(1);
-
-  if (!account || !account.active || !account.totpEnabled || !account.totpSecret) {
     await clearMfaChallenge();
     redirect("/team/anmelden?fehler=mfa-abgelaufen");
   }
 
-  const code = String(formData.get("code") ?? "").trim();
-  const secret = decryptSecret(account.totpSecret);
-  let ok = secret !== null && verifyTotp(secret, code);
-  let usedRecovery = false;
+  // Je Verbindung zählen nur Fehlversuche: beansprucht wird zwar vor der
+  // Prüfung, eine gelungene Anmeldung leert den Zähler aber wieder. Sonst
+  // stünde in einem Büro die siebte Person vor verschlossener Tür. Die
+  // Grenzen je Konto stehen in lib/auth/second-factor.ts.
+  const verdict = await consume(`mfa:${ip}`, MAX_ATTEMPTS, WINDOW_SECONDS);
+  if (!verdict.ok) return fail("Zu viele Versuche. Bitte in 15 Minuten erneut.");
 
-  // Kein gültiger Code? Als Wiederherstellungscode versuchen — die Eingabe
-  // sieht anders aus (mit Bindestrich), sodass beides nicht verwechselt wird.
-  if (!ok && code.includes("-") && account.mfaRecoveryCodes) {
-    const result = consumeRecoveryCode(account.mfaRecoveryCodes, code);
-    if (result.matched) {
-      ok = true;
-      usedRecovery = true;
-      await db
-        .update(staff)
-        .set({ mfaRecoveryCodes: result.codes, updatedAt: new Date() })
-        .where(eq(staff.id, account.id));
+  const result = await checkSecondFactor(
+    { id: pending.staffId, name: pending.name },
+    String(formData.get("code") ?? ""),
+    "anmeldung",
+  );
+
+  if (result === "gesperrt" || result === "verwendet") {
+    // Nicht geraten: dafür soll niemand seine Verbindung verlieren. Das Konto
+    // kann eine fremde Person gesperrt haben.
+    await refund(`mfa:${ip}`);
+    return fail(
+      result === "gesperrt"
+        ? `${SECOND_FACTOR_ERROR.gesperrt} Ein Wiederherstellungscode gilt weiterhin. Hast du dich nicht selbst vertippt, kennt jemand dein Passwort: setze es über „Passwort vergessen“ neu.`
+        : SECOND_FACTOR_ERROR.verwendet,
+    );
+  }
+  if (result === "falsch") {
+    if (verdict.used === MAX_ATTEMPTS) {
+      await blockIp(ip, 15, "Zu viele MFA-Versuche", "anmeldung");
+      await record("anmeldung.mfa-gesperrt", { label: "System" }, { staffId: pending.staffId });
     }
+    return fail(SECOND_FACTOR_ERROR.falsch);
   }
 
-  if (!ok) {
-    return { error: "Der Code stimmt nicht." };
-  }
-
-  // Ein Code gilt rund 90 Sekunden (ein Zeitfenster vor und zurück). Wer ihn
-  // in der Zeit mitliest — über die Schulter, per Bildschirmfreigabe — könnte
-  // ihn sonst ein zweites Mal verwenden. Deshalb gilt jeder nur einmal.
-  if (!usedRecovery) {
-    const digits = code.replace(/\s+/g, "");
-    const fresh = await consume(`totp-verwendet:${account.id}:${digits}`, 1, 120);
-    if (!fresh.ok) {
-      return { error: "Dieser Code wurde eben schon verwendet. Warte auf den nächsten." };
-    }
-  }
-
+  await clearBucket(`mfa:${ip}`);
   await clearMfaChallenge();
 
+  const usedRecovery = result === "wiederherstellungscode";
+  const account = { id: pending.staffId, label: pending.name };
   const store = await headers();
   await createSession(account.id, { userAgent: store.get("user-agent"), ip });
   // Nicht mit einem Wiederherstellungscode: wer den braucht, hat meist das
   // Gerät verloren — dann soll nicht gleich ein Browser 30 Tage gelten.
-  const remember = formData.get("merken") === "ja" && !usedRecovery;
+  const remember = wantsRemember && !usedRecovery;
   if (remember) await trustThisBrowser(account.id, store.get("user-agent"));
   await db.update(staff).set({ lastLoginAt: new Date() }).where(eq(staff.id, account.id));
-  await record(
-    "anmeldung.erfolgreich",
-    { id: account.id, label: account.name },
-    { weg: usedRecovery ? "wiederherstellungscode" : "totp", browserGemerkt: remember },
-  );
+  await record("anmeldung.erfolgreich", account, {
+    weg: usedRecovery ? "wiederherstellungscode" : "totp",
+    browserGemerkt: remember,
+  });
 
   if (usedRecovery) {
     // Wer einen Wiederherstellungscode braucht, hat vermutlich das Gerät
     // verloren — das gehört ins Protokoll für die Administration.
-    await record(
-      "anmeldung.wiederherstellungscode-verwendet",
-      { id: account.id, label: account.name },
-    );
+    await record("anmeldung.wiederherstellungscode-verwendet", account);
   }
 
-  redirect(account.mustChangePassword ? "/team/konto?erstanmeldung=1" : "/team");
+  redirect(pending.mustChangePassword ? "/team/konto?erstanmeldung=1" : "/team");
 }

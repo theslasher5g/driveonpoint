@@ -16,8 +16,8 @@ const PARTS = new Intl.DateTimeFormat("en-CA", {
   hour12: false,
 });
 
-/** Liest die Wanduhrzeit eines Zeitpunkts in Zürich aus. */
-function zonedParts(instant: Date) {
+/** Fragt den Formatter — genau, aber teuer (siehe offsetMinutes). */
+function formattedParts(instant: Date) {
   const parts = PARTS.formatToParts(instant);
   const get = (type: Intl.DateTimeFormatPartTypes) =>
     Number(parts.find((p) => p.type === type)?.value ?? "0");
@@ -32,11 +32,43 @@ function zonedParts(instant: Date) {
   };
 }
 
-/** Verschiebung Zürich→UTC in Minuten, für den gegebenen Zeitpunkt. */
+const HOUR_MS = 3_600_000;
+/** Obergrenze für den Zwischenspeicher: gut ein Jahr in Stunden. */
+const MAX_CACHED_HOURS = 10_000;
+const offsetByHour = new Map<number, number>();
+
+/**
+ * Verschiebung Zürich→UTC in Minuten, für den gegebenen Zeitpunkt.
+ *
+ * Eine Terminsuche braucht sie tausendfach, und jeder Aufruf des Formatters
+ * kostet ein Vielfaches der übrigen Rechnung — zusammen war das fast die
+ * ganze Rechenzeit der Buchungsseite. Umgestellt wird die Uhr nur zur
+ * vollen UTC-Stunde, darum genügt ein Wert pro Stunde. Die Grenze hält den
+ * Speicher klein, auch wenn jemand beliebige Daten abfragt.
+ */
 function offsetMinutes(instant: Date): number {
-  const p = zonedParts(instant);
-  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
-  return (asUtc - Math.floor(instant.getTime() / 1000) * 1000) / 60_000;
+  const hour = Math.floor(instant.getTime() / HOUR_MS);
+  const cached = offsetByHour.get(hour);
+  if (cached !== undefined) return cached;
+
+  const start = new Date(hour * HOUR_MS);
+  const p = formattedParts(start);
+  const offset = (Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - start.getTime()) / 60_000;
+  if (offsetByHour.size >= MAX_CACHED_HOURS) offsetByHour.clear();
+  offsetByHour.set(hour, offset);
+  return offset;
+}
+
+/** Liest die Wanduhrzeit eines Zeitpunkts in Zürich aus. */
+function zonedParts(instant: Date) {
+  const local = new Date(instant.getTime() + offsetMinutes(instant) * 60_000);
+  return {
+    year: local.getUTCFullYear(),
+    month: local.getUTCMonth() + 1,
+    day: local.getUTCDate(),
+    hour: local.getUTCHours(),
+    minute: local.getUTCMinutes(),
+  };
 }
 
 /**
@@ -64,6 +96,33 @@ export function zurichDay(instant: Date): string {
 export function zurichTime(instant: Date): string {
   const p = zonedParts(instant);
   return `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
+}
+
+/**
+ * Ein echtes Kalenderdatum? "2027-02-30" passt ins Muster, gibt es aber
+ * nicht — die Datenbank bricht damit ab, statt einfach nichts zu finden.
+ */
+export function isCalendarDay(day: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const parsed = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day;
+}
+
+/** Eine echte Uhrzeit "HH:MM", von 00:00 bis 23:59. */
+export function isClockTime(value: string): boolean {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+/**
+ * So steht "den ganzen Tag" in einer Abwesenheit. Bis 23:59, weil eine
+ * Uhrzeit 24:00 in Formularen und Anzeigen nicht vorkommt.
+ */
+export const WHOLE_DAY = { from: "00:00", to: "23:59" } as const;
+
+/** "08:00–12:00" oder "Ganzer Tag", aus den gespeicherten Zeiten. */
+export function formatTimeSpan(from: string, to: string, dash = "–"): string {
+  const [start, end] = [from.slice(0, 5), to.slice(0, 5)];
+  return start === WHOLE_DAY.from && end === WHOLE_DAY.to ? "Ganzer Tag" : `${start}${dash}${end}`;
 }
 
 /** Wochentag in Zürich, 0 = Sonntag. */

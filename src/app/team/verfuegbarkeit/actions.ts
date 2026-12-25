@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, gte, inArray } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -9,11 +9,33 @@ import { assertPermission } from "@/lib/auth/guard";
 import { can } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
 import { availabilityExceptions, availabilityRules, lessonTypes, staffLessonTypes } from "@/lib/db/schema";
-import { cancelCourseSession, courseSession } from "@/lib/course-cancel";
+import { findSlots } from "@/lib/booking";
+import { removeCourseDate } from "@/lib/course-cancel";
 import { keepBookedSessions } from "@/lib/course-dates";
+import { sessionBlocker, sessionParts } from "@/lib/course-move";
 import { bookingsDuringAbsence, type AbsenceConflict } from "@/lib/absence-conflicts";
-import { SECOND_DAY_MAX_OFFSET } from "@/lib/availability-rules";
-import { addDays, daysBetween, minutesSinceMidnight, todayInZurich, zurichToInstant, zurichWeekday } from "@/lib/time";
+import {
+  nextOccurrences,
+  ruleAppliesOn,
+  SECOND_DAY_MAX_OFFSET,
+  secondPartOf,
+  type RuleFrequency,
+  type SecondPartSource,
+} from "@/lib/availability-rules";
+import { COURSE_HORIZON_DAYS } from "@/lib/course-horizon";
+import { lockStaff } from "@/lib/staff-lock";
+import {
+  addDays,
+  daysBetween,
+  formatDayLong,
+  isCalendarDay,
+  isClockTime,
+  minutesSinceMidnight,
+  todayInZurich,
+  WHOLE_DAY,
+  zurichToInstant,
+  zurichWeekday,
+} from "@/lib/time";
 
 /** Höchstens rund zwei Monate am Stück, damit ein Tippfehler beim Enddatum
  * keine tausend Zeilen erzeugt. */
@@ -56,8 +78,8 @@ async function assertWindowFitsOffering(
 
 const timeRange = z
   .object({
-    von: z.string().regex(/^\d{2}:\d{2}$/, "Ungültige Uhrzeit."),
-    bis: z.string().regex(/^\d{2}:\d{2}$/, "Ungültige Uhrzeit."),
+    von: z.string().refine(isClockTime, "Ungültige Uhrzeit."),
+    bis: z.string().refine(isClockTime, "Ungültige Uhrzeit."),
   })
   .refine((value) => minutesSinceMidnight(value.bis) > minutesSinceMidnight(value.von), {
     message: "Das Ende muss nach dem Beginn liegen.",
@@ -65,13 +87,7 @@ const timeRange = z
 
 /** Ein echtes Kalenderdatum: "2026-02-30" passt ins Muster, gibt es aber nicht. */
 function calendarDay(message: string) {
-  return z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, message)
-    .refine((day) => {
-      const parsed = new Date(`${day}T00:00:00Z`);
-      return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day;
-    }, message);
+  return z.string().refine(isCalendarDay, message);
 }
 
 /**
@@ -115,6 +131,8 @@ export type AvailabilityState = {
   ok?: string;
   /** Eingetragen, aber in der Abwesenheit liegen schon gebuchte Termine. */
   conflicts?: AbsenceConflict[];
+  /** Kurstermin eingetragen, aber (noch) nicht buchbar: was im Weg ist. */
+  blocked?: string[];
 };
 
 /**
@@ -171,7 +189,7 @@ export async function addOfferingDateAction(
   }
 
   const [offering] = await db
-    .select({ capacity: lessonTypes.capacity })
+    .select()
     .from(lessonTypes)
     .where(eq(lessonTypes.id, input.lessonTypeId))
     .limit(1);
@@ -203,18 +221,21 @@ export async function addOfferingDateAction(
 
   let message: string;
   if (input.wiederholung === "einmalig") {
-    await db.insert(availabilityExceptions).values({
-      staffId,
-      lessonTypeId: input.lessonTypeId,
-      day: input.tag,
-      startTime: input.von,
-      endTime: input.bis,
-      ...second,
-      available: true,
+    await db.transaction(async (tx) => {
+      await lockStaff(tx, [staffId]);
+      await tx.insert(availabilityExceptions).values({
+        staffId,
+        lessonTypeId: input.lessonTypeId,
+        day: input.tag,
+        startTime: input.von,
+        endTime: input.bis,
+        ...second,
+        available: true,
+      });
     });
     message = isCourse ? "Kurstermin eingetragen." : "Datum eingetragen.";
   } else {
-    await db.insert(availabilityRules).values({
+    const rule = {
       staffId,
       lessonTypeId: input.lessonTypeId,
       frequency: input.wiederholung,
@@ -224,6 +245,31 @@ export async function addOfferingDateAction(
       ...second,
       validFrom: input.tag,
       validUntil: input.tagBis ?? null,
+    };
+    await db.transaction(async (tx) => {
+      await lockStaff(tx, [staffId]);
+      await tx.insert(availabilityRules).values(rule);
+      if (!isCourse) return;
+      // Früher abgesagte Termine zur selben Zeit gehören zu einer alten
+      // Serie. Blieben ihre Vermerke stehen, fehlten diese Tage in der neuen.
+      const marks = await tx
+        .select({ id: availabilityExceptions.id, day: availabilityExceptions.day })
+        .from(availabilityExceptions)
+        .where(
+          and(
+            eq(availabilityExceptions.staffId, staffId),
+            eq(availabilityExceptions.lessonTypeId, input.lessonTypeId),
+            eq(availabilityExceptions.startTime, input.von),
+            eq(availabilityExceptions.cancelledSession, true),
+            gte(availabilityExceptions.day, input.tag),
+          ),
+        );
+      const outdated = marks.filter((mark) => ruleAppliesOn(rule, mark.day, zurichWeekday(mark.day)));
+      if (outdated.length > 0) {
+        await tx
+          .delete(availabilityExceptions)
+          .where(inArray(availabilityExceptions.id, outdated.map((mark) => mark.id)));
+      }
     });
     message = isCourse ? "Kursserie eingetragen." : "Wiederkehrende Zeit eingetragen.";
   }
@@ -238,7 +284,87 @@ export async function addOfferingDateAction(
 
   revalidatePath("/team/verfuegbarkeit");
   revalidatePath("/team/kalender");
-  return { ok: message };
+
+  const blocked = isCourse
+    ? await blockedSessions({
+        lessonType: offering,
+        staffId,
+        frequency: input.wiederholung,
+        day: input.tag,
+        until: input.tagBis ?? null,
+        from: input.von,
+        to: input.bis,
+        second,
+      })
+    : [];
+  return { ok: message, ...(blocked.length > 0 ? { blocked } : {}) };
+}
+
+/** So viele nicht buchbare Termine einer Serie werden einzeln genannt. */
+const BLOCKED_SHOWN = 3;
+
+/**
+ * Was steht den eben eingetragenen Kursterminen im Weg? Liegt schon eine
+ * Fahrstunde oder eine Abwesenheit in der Zeit, erscheint der Kurs nicht in
+ * der Buchung — "eingetragen" allein liess glauben, er sei online.
+ */
+async function blockedSessions(input: {
+  lessonType: typeof lessonTypes.$inferSelect;
+  staffId: string;
+  frequency: "einmalig" | RuleFrequency;
+  day: string;
+  until: string | null;
+  from: string;
+  to: string;
+  second: SecondPartSource | null;
+}): Promise<string[]> {
+  const today = todayInZurich();
+  const horizonEnd = addDays(today, COURSE_HORIZON_DAYS - 1);
+  const days = (
+    input.frequency === "einmalig"
+      ? [input.day]
+      : nextOccurrences(
+          {
+            frequency: input.frequency,
+            weekday: zurichWeekday(input.day),
+            validFrom: input.day,
+            validUntil: input.until,
+          },
+          input.day,
+          COURSE_HORIZON_DAYS,
+        )
+  ).filter((day) => day <= horizonEnd && zurichToInstant(day, input.from).getTime() > Date.now());
+  if (days.length === 0) return [];
+
+  const slots = await findSlots({
+    lessonType: input.lessonType,
+    fromDay: days[0],
+    days: daysBetween(days[0], days[days.length - 1]) + 1,
+    staffId: input.staffId,
+    ignoreLeadTime: true,
+  });
+  const bookable = new Set(slots.filter((slot) => slot.time === input.from).map((slot) => slot.day));
+
+  const reasons: string[] = [];
+  let more = 0;
+  for (const day of days) {
+    if (bookable.has(day)) continue;
+    if (reasons.length >= BLOCKED_SHOWN) {
+      more += 1;
+      continue;
+    }
+    const blocker = await sessionBlocker({
+      lessonTypeId: input.lessonType.id,
+      bufferMinutes: input.lessonType.bufferMinutes,
+      staffId: input.staffId,
+      parts: sessionParts(day, input.from, input.to, input.second ? secondPartOf(input.second, day) : null),
+      ownSession: { day, time: input.from },
+      ownBookingIds: [],
+    });
+    if (blocker) reasons.push(`${formatDayLong(day)}: ${blocker}`);
+  }
+  if (more > 0) reasons.push(`Dazu ${more} weitere ${more === 1 ? "Termin" : "Termine"} der Serie.`);
+  return reasons;
 }
 
 export async function deleteRuleAction(formData: FormData): Promise<void> {
@@ -256,6 +382,8 @@ export async function deleteRuleAction(formData: FormData): Promise<void> {
   if (!rule) return;
 
   await db.transaction(async (tx) => {
+    // Erst sperren: eine Anmeldung aus demselben Moment zählt so noch mit.
+    await lockStaff(tx, [staffId]);
     // Kursserie: Termine mit Anmeldungen bleiben als einzelne Daten stehen.
     await keepBookedSessions(tx, rule);
     await tx.delete(availabilityRules).where(eq(availabilityRules.id, rule.id));
@@ -271,6 +399,7 @@ export async function addExceptionAction(
   formData: FormData,
 ): Promise<AvailabilityState> {
   const { user, staffId } = await resolveTarget(formData);
+  const wholeDay = formData.get("art") === "abwesend" && formData.get("ganztags") === "ja";
 
   const parsed = z
     .object({
@@ -288,8 +417,10 @@ export async function addExceptionAction(
     .safeParse({
       tag: formData.get("tag"),
       tagBis: formData.get("tagBis") || undefined,
-      von: formData.get("von"),
-      bis: formData.get("bis"),
+      // "Ganzer Tag" deckt den ganzen Tag ab, egal wie lange die Person an
+      // diesem Tag sonst verfügbar ist.
+      von: wholeDay ? WHOLE_DAY.from : (formData.get("von") ?? ""),
+      bis: wholeDay ? WHOLE_DAY.to : (formData.get("bis") ?? ""),
       art: formData.get("art"),
       lessonTypeId: formData.get("lessonTypeId") || undefined,
       notiz: formData.get("notiz") || undefined,
@@ -335,17 +466,22 @@ export async function addExceptionAction(
     }
   }
 
-  await db.insert(availabilityExceptions).values(
-    days.map((day) => ({
-      staffId,
-      lessonTypeId: parsed.data.lessonTypeId ?? null,
-      day,
-      startTime: parsed.data.von,
-      endTime: parsed.data.bis,
-      available: parsed.data.art === "frei",
-      note: parsed.data.notiz ?? null,
-    })),
-  );
+  // Unter der Sperre: eine Buchung aus demselben Moment sieht die
+  // Abwesenheit, oder sie steht danach unten in den Konflikten.
+  await db.transaction(async (tx) => {
+    await lockStaff(tx, [staffId]);
+    await tx.insert(availabilityExceptions).values(
+      days.map((day) => ({
+        staffId,
+        lessonTypeId: parsed.data.lessonTypeId ?? null,
+        day,
+        startTime: parsed.data.von,
+        endTime: parsed.data.bis,
+        available: parsed.data.art === "frei",
+        note: parsed.data.notiz ?? null,
+      })),
+    );
+  });
 
   await record("verfuegbarkeit.ausnahme-erstellt", { id: user.id, label: user.name }, {
     fuer: staffId,
@@ -405,14 +541,9 @@ export async function deleteExceptionAction(formData: FormData): Promise<void> {
   if (entry.available && entry.lessonTypeId && (entry.capacity ?? 1) > 1) {
     const startsAt = zurichToInstant(entry.day, entry.startTime.slice(0, 5));
     if (startsAt.getTime() > Date.now()) {
-      const { participants, waiting } = await courseSession(entry.lessonTypeId, startsAt);
-      const own = participants.filter((participant) => participant.staffId === staffId).length;
-      if (own > 0) {
-        redirect(`/team/verfuegbarkeit?person=${staffId}&kursBelegt=${own}&tag=${entry.day}`);
-      }
-      // Niemand angemeldet, aber eine Warteliste: die erfährt es per Mail.
-      if (participants.length === 0 && waiting.length > 0) {
-        await cancelCourseSession({ lessonTypeId: entry.lessonTypeId, startsAt, message: null });
+      const result = await removeCourseDate({ id, staffId, lessonTypeId: entry.lessonTypeId, startsAt });
+      if (!result.removed) {
+        redirect(`/team/verfuegbarkeit?person=${staffId}&kursBelegt=${result.participants}&tag=${entry.day}`);
       }
     }
   }

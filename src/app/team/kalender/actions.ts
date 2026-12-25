@@ -15,7 +15,28 @@ import { notifyWaitlist, removeFromWaitlist } from "@/lib/waitlist";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { env } from "@/lib/env";
-import { zurichDay, zurichTime } from "@/lib/time";
+import { isCalendarDay, isClockTime, zurichDay, zurichTime } from "@/lib/time";
+
+/**
+ * Zurück zur Ansicht, aus der die Aktion kam (Monat oder Woche, gefilterte
+ * Person). Nur bekannte Angaben: der Wert kommt aus dem Browser.
+ */
+function calendarUrl(formData: FormData, extra: Record<string, string>): string {
+  const before = new URLSearchParams(String(formData.get("ansicht") ?? "").slice(0, 300));
+  const allowed: [string, RegExp][] = [
+    ["ansicht", /^(monat|woche)$/],
+    ["monat", /^\d{4}-\d{2}$/],
+    ["woche", /^\d{4}-\d{2}-\d{2}$/],
+    ["person", /^[0-9a-f-]{36}$/i],
+  ];
+  const params = new URLSearchParams();
+  for (const [key, pattern] of allowed) {
+    const value = before.get(key);
+    if (value && pattern.test(value)) params.set(key, value);
+  }
+  for (const [key, value] of Object.entries(extra)) params.set(key, value);
+  return `/team/kalender?${params}`;
+}
 
 /** Absage durch die Fahrschule, inklusive Benachrichtigung der Kundschaft. */
 export async function cancelByStaffAction(formData: FormData): Promise<void> {
@@ -40,7 +61,10 @@ export async function cancelByStaffAction(formData: FormData): Promise<void> {
     .where(eq(bookings.id, id))
     .limit(1);
 
-  if (!entry || entry.status === "abgesagt") return;
+  if (!entry) return;
+  if (entry.status === "abgesagt") {
+    redirect(calendarUrl(formData, { abgesagt: entry.reference, mail: "schon" }));
+  }
 
   const now = new Date();
   // Nur wenn er noch steht: hat die Kundschaft im selben Moment selbst
@@ -49,17 +73,27 @@ export async function cancelByStaffAction(formData: FormData): Promise<void> {
     .update(bookings)
     .set({ status: "abgesagt", cancelledAt: now, cancelledBy: "fahrschule", updatedAt: now })
     .where(and(eq(bookings.id, id), ne(bookings.status, "abgesagt")))
-    .returning({ id: bookings.id });
-  if (changed.length === 0) return;
+    // Beginn aus der geänderten Zeile: wurde er eben noch verschoben,
+    // nennt die Mail die Zeit, die wirklich abgesagt ist.
+    .returning({ startsAt: bookings.startsAt });
+  if (changed.length === 0) {
+    redirect(calendarUrl(formData, { abgesagt: entry.reference, mail: "schon" }));
+  }
+  const { startsAt } = changed[0];
+  // Nachträglich aufgeräumt: "Dein Termin ist abgesagt" zu einer Stunde von
+  // gestern verwirrt nur, und auf der Warteliste ist auch niemand mehr.
+  const over = startsAt.getTime() <= now.getTime();
 
   // Ein Platz im Kurs ist frei — die Warteliste erfährt es.
-  await notifyWaitlist(entry.lessonTypeId, entry.startsAt);
+  await notifyWaitlist(entry.lessonTypeId, startsAt);
 
   await record("buchung.abgesagt-intern", { id: user.id, label: user.name }, {
     referenz: entry.reference,
+    ...(over ? { nachtraeglich: "ja" } : {}),
   });
 
-  if (entry.customerEmail) {
+  let mail = over ? "vorbei" : "keine";
+  if (entry.customerEmail && !over) {
     try {
       await sendStaffCancellation({
         to: entry.customerEmail,
@@ -67,15 +101,18 @@ export async function cancelByStaffAction(formData: FormData): Promise<void> {
         reference: entry.reference,
         lessonName: entry.lessonName ?? "Termin",
         slug: entry.lessonSlug,
-        startsAt: entry.startsAt,
+        startsAt,
       });
+      mail = "ja";
     } catch (error) {
+      mail = "fehler";
       console.error("Absagemail konnte nicht versendet werden:", error);
     }
   }
 
   revalidatePath("/team/kalender");
   revalidatePath("/team");
+  redirect(calendarUrl(formData, { abgesagt: entry.reference, mail }));
 }
 
 /**
@@ -146,8 +183,8 @@ export async function rescheduleBookingAction(
   const tag = String(formData.get("tag") ?? "");
   const zeit = String(formData.get("zeit") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return { error: "Ungültiger Termin." };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(tag)) return { error: "Ungültiges Datum." };
-  if (!/^\d{2}:\d{2}$/.test(zeit)) return { error: "Ungültige Uhrzeit." };
+  if (!isCalendarDay(tag)) return { error: "Ungültiges Datum." };
+  if (!isClockTime(zeit)) return { error: "Ungültige Uhrzeit." };
 
   const [entry] = await db
     .select({
@@ -157,6 +194,7 @@ export async function rescheduleBookingAction(
       startsAt: bookings.startsAt,
       customerName: bookings.customerName,
       customerEmail: bookings.customerEmail,
+      customerPhone: bookings.customerPhone,
       reference: bookings.reference,
       cancelToken: bookings.cancelToken,
     })
@@ -166,6 +204,13 @@ export async function rescheduleBookingAction(
 
   if (!entry || entry.status === "abgesagt" || !entry.staffId || !entry.lessonTypeId) {
     return { error: "Dieser Termin lässt sich nicht verschieben." };
+  }
+  // Sonst verschwände der Termin aus der Buchhaltung des Tages, an dem er
+  // stattfand, samt dem Vermerk "nicht erschienen".
+  if (entry.startsAt.getTime() <= Date.now()) {
+    return {
+      error: "Dieser Termin hat schon begonnen und lässt sich nicht mehr verschieben. Erfasse stattdessen einen neuen Termin.",
+    };
   }
   // Eine Online-Anfrage ohne Bestätigung verfällt ohnehin; verschoben bekäme
   // die Kundschaft eine Mail mit Absagelink zu einem Termin, den sie nie
@@ -207,13 +252,15 @@ export async function rescheduleBookingAction(
     second: slot.second,
     retentionDays: env.retentionDays,
     movedBy: "fahrschule",
+    expectedStartsAt: entry.startsAt,
+    mustBeOffered: true,
   });
   if ("error" in moved) return { error: moved.error };
 
   // Beim alten Kurstermin ist jetzt ein Platz frei; beim neuen steht die
   // Person nicht mehr auf der Warteliste.
-  await notifyWaitlist(entry.lessonTypeId, entry.startsAt);
-  await removeFromWaitlist(entry.lessonTypeId, slot.startsAt, entry.customerEmail);
+  await notifyWaitlist(entry.lessonTypeId, entry.startsAt, true);
+  await removeFromWaitlist(entry.lessonTypeId, slot.startsAt, entry.customerEmail, entry.customerPhone);
 
   const von = `${zurichDay(entry.startsAt)} ${zurichTime(entry.startsAt)}`;
   await record("buchung.verschoben", { id: user.id, label: user.name }, {
@@ -324,8 +371,8 @@ export async function moveCourseAction(
   const tag = String(formData.get("tag") ?? "");
   const zeit = String(formData.get("zeit") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) return { error: "Ungültiger Termin." };
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(tag)) return { error: "Bitte ein Datum wählen." };
-  if (!/^\d{2}:\d{2}$/.test(zeit)) return { error: "Bitte eine Uhrzeit wählen." };
+  if (!isCalendarDay(tag)) return { error: "Bitte ein Datum wählen." };
+  if (!isClockTime(zeit)) return { error: "Bitte eine Uhrzeit wählen." };
   const message = String(formData.get("nachricht") ?? "").trim().slice(0, 500) || null;
 
   const [entry] = await db

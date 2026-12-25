@@ -5,10 +5,15 @@ import { ActionMenu, ActionMenuItem } from "@/components/action-menu";
 import { CancelBookingButton } from "@/components/cancel-booking-button";
 import { requestReviewAction, toggleNoShowAction } from "./actions";
 import { DeleteExceptionButton } from "@/components/availability-delete";
+import { telHref } from "@/lib/phone";
 
 export type DayBooking = {
   id: string;
   timeLabel: string;
+  /** Beginn mit Datum, für die Rückfrage beim Absagen. */
+  when: string;
+  started: boolean;
+  hasEmail: boolean;
   customerName: string;
   customerPhone: string | null;
   customerNote: string | null;
@@ -135,7 +140,7 @@ export function DayEntries({
               </p>
               {booking.customerPhone && (
                 <a
-                  href={`tel:${booking.customerPhone}`}
+                  href={telHref(booking.customerPhone)}
                   className="nums text-fine text-signal-ink font-semibold block mt-2"
                 >
                   {booking.customerPhone}
@@ -148,7 +153,7 @@ export function DayEntries({
               <DialogActions onClose={() => setSelected(null)}>
                 {(manages || booking.noShow || booking.review.single) && (
                   <ActionMenu label="Termin verwalten" align="left">
-                    {manages && (
+                    {manages && !booking.started && (
                       <ActionMenuItem href={`/team/kalender/verschieben?id=${booking.id}`}>
                         Verschieben
                       </ActionMenuItem>
@@ -179,7 +184,15 @@ export function DayEntries({
                         <ActionMenuItem type="submit">Ganzen Kurs um Bewertung bitten</ActionMenuItem>
                       </form>
                     )}
-                    {manages && <CancelBookingButton bookingId={booking.id} />}
+                    {manages && (
+                      <CancelBookingButton
+                        bookingId={booking.id}
+                        customerName={booking.customerName}
+                        when={booking.when}
+                        hasEmail={booking.hasEmail}
+                        started={booking.started}
+                      />
+                    )}
                     {manages && booking.cancellableCourse && (
                       <ActionMenuItem href={`/team/kalender/kurs-absagen?id=${booking.id}`} danger>
                         Ganzen Kurs absagen

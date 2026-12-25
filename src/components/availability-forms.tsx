@@ -1,8 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useActionState, useState } from "react";
-import { useFormStatus } from "react-dom";
+import { startTransition, useActionState, useState } from "react";
 import { occurrences, ordinalLabel, SECOND_DAY_MAX_OFFSET } from "@/lib/availability-rules";
 import { COURSE_SESSIONS_SHOWN } from "@/lib/course-horizon";
 import {
@@ -13,6 +12,19 @@ import {
 import { addDays, daysBetween, formatDate, formatDayLong, fromMinutes, minutesSinceMidnight, weekdayName, zurichWeekday } from "@/lib/time";
 
 const EMPTY: AvailabilityState = {};
+
+/**
+ * Selbst abschicken statt über `action`: React leert ein Formular nach jeder
+ * Rückmeldung, auch nach einem Fehler — dann war alles Eingetippte weg.
+ * `action` bleibt am Formular stehen, damit es auch ohne Skript geht.
+ */
+function submitKeepingValues(action: (formData: FormData) => void) {
+  return (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    startTransition(() => action(formData));
+  };
+}
 const DEFAULT_START = "08:00";
 
 type Repeat = "einmalig" | "taeglich" | "woechentlich" | "monatlich";
@@ -49,7 +61,7 @@ export function OfferingDateForm({
   course: boolean;
   today: string;
 }) {
-  const [state, action] = useActionState(addOfferingDateAction, EMPTY);
+  const [state, action, pending] = useActionState(addOfferingDateAction, EMPTY);
   // Ein Zeitfenster kürzer als die Termindauer zeigt nie einen buchbaren
   // Slot — der Vorschlag passt sich darum je Angebot an.
   const defaultEnd = fromMinutes(minutesSinceMidnight(DEFAULT_START) + durationMinutes);
@@ -66,12 +78,11 @@ export function OfferingDateForm({
   const [to2, setTo2] = useState(defaultEnd);
   const withSecond = course && twoDays;
 
-  // Nach jeder Rückmeldung setzt React die Felder zurück, auch bei einem
-  // Fehler. Der eigene Zustand muss mit, sonst zeigen Felder und
-  // Zusammenfassung Verschiedenes.
+  // Eingetragen: leer für den nächsten Eintrag. Nach einem Fehler bleibt
+  // alles stehen, damit nur die eine Angabe zu korrigieren ist.
   const [handled, setHandled] = useState(state);
-  if (state !== handled) {
-    setHandled(state);
+  if (state !== handled) setHandled(state);
+  if (state !== handled && state.ok) {
     setDay("");
     setEndDay("");
     setFrom(DEFAULT_START);
@@ -86,7 +97,7 @@ export function OfferingDateForm({
   const id = (name: string) => `${name}-${lessonTypeId}`;
 
   return (
-    <form action={action} className="rounded-[var(--radius-control)] bg-concrete p-4 sm:p-5">
+    <form action={action} onSubmit={submitKeepingValues(action)} className="rounded-[var(--radius-control)] bg-concrete p-4 sm:p-5">
       <input type="hidden" name="person" value={person} />
       <input type="hidden" name="lessonTypeId" value={lessonTypeId} />
       <h3 className="text-fine font-bold mb-3">
@@ -173,6 +184,7 @@ export function OfferingDateForm({
       )}
 
       <FormFooter
+        pending={pending}
         summary={summarize({
           repeat,
           day,
@@ -348,7 +360,13 @@ function DayField({
 }
 
 /** Zusammenfassung links, Knopf rechts — der letzte Blick vor dem Eintragen. */
-function FormFooter({ summary }: { summary: { pattern: string; rest: string } | null }) {
+function FormFooter({
+  summary,
+  pending,
+}: {
+  summary: { pattern: string; rest: string } | null;
+  pending: boolean;
+}) {
   return (
     <div className="mt-5 pt-4 border-t border-deep/12 flex flex-wrap items-center gap-x-4 gap-y-3">
       <p className="text-fine flex-1 min-w-[12rem]" aria-live="polite">
@@ -361,7 +379,7 @@ function FormFooter({ summary }: { summary: { pattern: string; rest: string } | 
           <span className="text-slate">Wähle ein Datum.</span>
         )}
       </p>
-      <Submit label="Eintragen" busy="…" />
+      <Submit label="Eintragen" busy="…" pending={pending} />
     </div>
   );
 }
@@ -377,16 +395,35 @@ export function AvailabilityExceptionForm({
   person: string;
   offerings: { id: string; name: string }[];
 }) {
-  const [exceptionState, exceptionAction] = useActionState(addExceptionAction, EMPTY);
+  const [exceptionState, exceptionAction, pending] = useActionState(addExceptionAction, EMPTY);
+  // Standard ist der ganze Tag: mit einer vorgeschlagenen Uhrzeit blieben die
+  // Abende während der Ferien buchbar, ohne dass es jemandem auffiel.
+  const [wholeDay, setWholeDay] = useState(true);
+
+  // Nach dem Eintragen ein frisches Formular (neuer `key`), nach einem
+  // Fehler bleibt das Eingetippte stehen.
+  const [handled, setHandled] = useState(exceptionState);
+  const [round, setRound] = useState(0);
+  if (exceptionState !== handled) {
+    setHandled(exceptionState);
+    if (exceptionState.ok) {
+      setRound(round + 1);
+      setWholeDay(true);
+    }
+  }
 
   return (
-    <form action={exceptionAction} className="surface bg-paper p-4 mt-5">
+    <form
+      action={exceptionAction}
+      onSubmit={submitKeepingValues(exceptionAction)}
+      className="surface bg-paper p-4 mt-5"
+    >
       <input type="hidden" name="person" value={person} />
       <input type="hidden" name="art" value="abwesend" />
       <h3 className="text-fine font-bold mb-3">Abwesenheit eintragen</h3>
       <Feedback state={exceptionState} />
 
-      <div className="flex flex-wrap items-end gap-3 mt-3">
+      <div key={round} className="flex flex-wrap items-end gap-3 mt-3">
         <div className="min-w-[9rem]">
           <label className="field-label text-fine" htmlFor="tag">
             Erster Tag
@@ -401,7 +438,19 @@ export function AvailabilityExceptionForm({
           <input id="tagBis" name="tagBis" type="date" className="field nums py-2" />
         </div>
 
-        <TimeRange idPrefix="ausnahme" defaultFrom="08:00" defaultTo="17:00" />
+        <label className="flex items-center gap-2.5 py-2.5 cursor-pointer text-fine font-semibold">
+          <input
+            type="checkbox"
+            name="ganztags"
+            value="ja"
+            checked={wholeDay}
+            onChange={(event) => setWholeDay(event.target.checked)}
+            className="w-5 h-5 accent-signal"
+          />
+          Ganzer Tag
+        </label>
+
+        {!wholeDay && <TimeRange idPrefix="ausnahme" defaultFrom="08:00" defaultTo="17:00" />}
 
         {offerings.length > 1 && (
           <div className="min-w-[11rem] flex-1">
@@ -432,7 +481,7 @@ export function AvailabilityExceptionForm({
           />
         </div>
 
-        <Submit label="Eintragen" busy="…" />
+        <Submit label="Eintragen" busy="…" pending={pending} />
       </div>
     </form>
   );
@@ -517,6 +566,19 @@ function Feedback({ state }: { state: AvailabilityState }) {
           {state.ok}
         </p>
         {state.conflicts && state.conflicts.length > 0 && <AbsenceConflicts conflicts={state.conflicts} />}
+        {state.blocked && state.blocked.length > 0 && (
+          <div role="alert" className="notice notice-warn mt-3">
+            <p>
+              Noch nicht buchbar, weil etwas anderes im Weg ist. Verschiebe oder entferne es, dann
+              erscheint der Kurs von selbst in der Buchung.
+            </p>
+            <ul className="mt-2 space-y-1 font-normal">
+              {state.blocked.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          </div>
+        )}
       </>
     );
   }
@@ -559,8 +621,7 @@ function AbsenceConflicts({ conflicts }: { conflicts: NonNullable<AvailabilitySt
   );
 }
 
-function Submit({ label, busy }: { label: string; busy: string }) {
-  const { pending } = useFormStatus();
+function Submit({ label, busy, pending }: { label: string; busy: string; pending: boolean }) {
   return (
     <button type="submit" className="btn btn-primary py-2 px-4 text-fine" disabled={pending}>
       {pending ? busy : label}

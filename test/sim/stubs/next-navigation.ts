@@ -12,3 +12,8 @@ export function redirect(url: string): never {
 export function notFound(): never {
   throw new RedirectSignal("404");
 }
+
+/** In Actions mit eigenem catch: die Weiterleitung ist kein Fehler. */
+export function unstable_rethrow(error: unknown): void {
+  if (error instanceof RedirectSignal) throw error;
+}

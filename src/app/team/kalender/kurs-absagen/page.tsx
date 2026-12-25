@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
 import { CourseCancelForm } from "@/components/course-cancel-form";
@@ -5,9 +6,12 @@ import { requirePermission } from "@/lib/auth/guard";
 import { courseSession } from "@/lib/course-cancel";
 import { db } from "@/lib/db";
 import { bookings } from "@/lib/db/schema";
+import { telHref } from "@/lib/phone";
 import { formatDayLong, zurichDay, zurichTime } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Kurs absagen" };
 
 type Params = Promise<{ id?: string }>;
 
@@ -68,7 +72,7 @@ export default async function KursAbsagenPage({ searchParams }: { searchParams: 
                       {" · "}
                       <span className="text-danger font-semibold">keine Mail, anrufen: </span>
                       <a
-                        href={`tel:${participant.customerPhone.replace(/\s+/g, "")}`}
+                        href={telHref(participant.customerPhone)}
                         className="nums text-signal-ink font-semibold"
                       >
                         {participant.customerPhone}

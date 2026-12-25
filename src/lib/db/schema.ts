@@ -303,7 +303,7 @@ export const bookings = pgTable(
   "bookings",
   {
     id: uuid("id").defaultRandom().primaryKey(),
-    // Kurzes Kürzel für die Bestätigungsmail, z. B. "DOP-7K2M".
+    // Kurzes Kürzel für die Bestätigungsmail, z. B. "DOP-7K2MXR".
     reference: text("reference").notNull(),
     staffId: uuid("staff_id").references(() => staff.id, { onDelete: "set null" }),
     lessonTypeId: uuid("lesson_type_id").references(() => lessonTypes.id, {

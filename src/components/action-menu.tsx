@@ -1,7 +1,10 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
+
+/** Abstand zum Knopf und zum Rand des Fensters. */
+const GAP = 8;
 
 /**
  * Das Drei-Punkte-Menü für Aktionen an einer Zeile oder Karte — Passwort
@@ -21,6 +24,26 @@ export function ActionMenu({
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
+
+  // Am Fenster ausgerichtet statt am Knopf: die Wochenansicht scrollt
+  // seitlich und schnitt das Menü der Montagskarten am Rand ab. So bleibt es
+  // ganz sichtbar, auch wenn neben oder unter dem Knopf kein Platz ist.
+  useLayoutEffect(() => {
+    const button = rootRef.current?.getBoundingClientRect();
+    const menu = menuRef.current;
+    if (!open || !button || !menu) return;
+    const { offsetWidth: width, offsetHeight: height } = menu;
+    const maxLeft = document.documentElement.clientWidth - width - GAP;
+    const left = align === "right" ? button.right - width : button.left;
+    const below = button.bottom + GAP;
+    const fitsBelow = below + height + GAP <= window.innerHeight;
+    setPlace({
+      left: Math.max(GAP, Math.min(left, maxLeft)),
+      top: fitsBelow ? below : Math.max(GAP, button.top - GAP - height),
+    });
+  }, [open, align]);
 
   useEffect(() => {
     if (!open) return;
@@ -32,9 +55,17 @@ export function ActionMenu({
       if (event.key === "Escape") setOpen(false);
     }
 
+    // Das Menü steht fest im Fenster und bliebe beim Scrollen stehen,
+    // während die Karte darunter wegwandert.
+    const close = () => setOpen(false);
+
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", close, { capture: true, passive: true });
+    window.addEventListener("resize", close);
     return () => {
+      window.removeEventListener("scroll", close, { capture: true });
+      window.removeEventListener("resize", close);
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -59,6 +90,7 @@ export function ActionMenu({
 
       {open && (
         <div
+          ref={menuRef}
           role="menu"
           onClick={() => {
             // Erst nach dem aktuellen Klick schliessen: ein Submit-Knopf
@@ -68,9 +100,8 @@ export function ActionMenu({
             // überhaupt abschickt, und die Aktion verpufft stillschweigend.
             window.setTimeout(() => setOpen(false), 0);
           }}
-          className={`glass absolute z-30 top-full mt-2 min-w-[13rem] rounded-[var(--radius-control)] p-1.5 ${
-            align === "right" ? "right-0" : "left-0"
-          }`}
+          style={place ?? { left: 0, top: 0, visibility: "hidden" }}
+          className="glass fixed z-30 min-w-[13rem] max-w-[calc(100vw-1rem)] rounded-[var(--radius-control)] p-1.5"
         >
           {children}
         </div>

@@ -6,7 +6,16 @@ import { env } from "@/lib/env";
 import { reviewAskable } from "@/lib/reviews";
 import { db } from "@/lib/db";
 import { availabilityExceptions, bookings, lessonTypes, staff } from "@/lib/db/schema";
-import { monthName, todayInZurich, weekdayName, zurichDay, zurichTime, zurichToInstant, zurichWeekday } from "@/lib/time";
+import {
+  formatDayLong,
+  formatTimeSpan,
+  monthName,
+  todayInZurich,
+  weekdayName,
+  zurichDay,
+  zurichTime,
+  zurichToInstant,
+} from "@/lib/time";
 import { DayEntries, type DayAbsence, type DayBooking } from "./day-entries";
 import { monthGridDays, yearMonthOf } from "./dates";
 
@@ -109,10 +118,16 @@ export async function MonthView({
   const byDayParts = entries.flatMap((entry) =>
     entry.secondStartsAt && entry.secondEndsAt
       ? [
-          { ...entry, part: 1 as 1 | 2 | null },
-          { ...entry, startsAt: entry.secondStartsAt, endsAt: entry.secondEndsAt, part: 2 as 1 | 2 | null },
+          { ...entry, beginsAt: entry.startsAt, part: 1 as 1 | 2 | null },
+          {
+            ...entry,
+            beginsAt: entry.startsAt,
+            startsAt: entry.secondStartsAt,
+            endsAt: entry.secondEndsAt,
+            part: 2 as 1 | 2 | null,
+          },
         ]
-      : [{ ...entry, part: null as 1 | 2 | null }],
+      : [{ ...entry, beginsAt: entry.startsAt, part: null as 1 | 2 | null }],
   );
 
   return (
@@ -141,6 +156,9 @@ export async function MonthView({
           const shownEntries: DayBooking[] = shown.map((entry) => ({
             id: entry.id,
             timeLabel: `${zurichTime(entry.startsAt)}–${zurichTime(entry.endsAt)}`,
+            when: `${formatDayLong(zurichDay(entry.beginsAt))}, ${zurichTime(entry.beginsAt)} Uhr`,
+            started: entry.beginsAt.getTime() <= now,
+            hasEmail: !!entry.customerEmail,
             customerName: entry.customerName ?? "Angaben gelöscht",
             customerPhone: entry.customerPhone,
             customerNote: entry.customerNote,
@@ -149,7 +167,7 @@ export async function MonthView({
             history: describeHistory(histories.get(entry.id), {
               course: (entry.lessonCapacity ?? 1) > 1,
             }),
-            cancellableCourse: (entry.lessonCapacity ?? 1) > 1 && entry.startsAt.getTime() > now,
+            cancellableCourse: (entry.lessonCapacity ?? 1) > 1 && entry.beginsAt.getTime() > now,
             review: {
               single: reviewAskable(entry) && (manages || entry.staffId === userId),
               course:
@@ -160,7 +178,7 @@ export async function MonthView({
             },
             // Begonnene Termine: Leitung für alle, Fahrlehrperson für die eigenen.
             noShow:
-              entry.startsAt.getTime() <= now && (manages || entry.staffId === userId)
+              entry.beginsAt.getTime() <= now && (manages || entry.staffId === userId)
                 ? entry.noShowAt
                   ? "markiert"
                   : "offen"
@@ -172,7 +190,7 @@ export async function MonthView({
             .map((row) => ({
               id: row.id,
               staffId: row.staffId,
-              timeLabel: `${row.startTime.slice(0, 5)}–${row.endTime.slice(0, 5)}`,
+              timeLabel: formatTimeSpan(row.startTime, row.endTime),
               note: row.note,
               lessonName: row.lessonName,
               staffName: seesEveryone && !focus ? row.staffName : null,

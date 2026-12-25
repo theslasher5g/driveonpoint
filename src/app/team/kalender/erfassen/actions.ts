@@ -19,7 +19,10 @@ import {
   type BookedAppointment,
 } from "@/lib/booking-mail";
 import { env } from "@/lib/env";
-import { addDays } from "@/lib/time";
+import { phoneNumber } from "@/lib/form-input";
+import { rawPhoneFrom } from "@/lib/phone";
+import { addDays, isCalendarDay, isClockTime } from "@/lib/time";
+import { removeFromWaitlist } from "@/lib/waitlist";
 
 export type ManualBookingState = {
   error?: string;
@@ -33,18 +36,19 @@ export async function createManualBookingAction(
   formData: FormData,
 ): Promise<ManualBookingState> {
   const values: Record<string, string> = {};
-  for (const key of ["name", "telefon", "email", "bemerkung", "wiederholen", "bewertung"]) {
+  for (const key of ["name", "email", "bemerkung", "wiederholen", "bewertung"]) {
     const value = formData.get(key);
     if (typeof value === "string") values[key] = value.slice(0, 600);
   }
+  values.telefon = rawPhoneFrom(formData);
   return { ...(await createManualBooking(previous, formData)), values };
 }
 
 const schema = z.object({
   angebot: z.string().min(1).max(60),
   person: z.string().uuid(),
-  tag: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Ungültiges Datum."),
-  zeit: z.string().regex(/^\d{2}:\d{2}$/, "Ungültige Uhrzeit."),
+  tag: z.string().refine(isCalendarDay, "Ungültiges Datum."),
+  zeit: z.string().refine(isClockTime, "Ungültige Uhrzeit."),
   name: z.string().trim().min(2, "Bitte den Namen angeben.").max(120, "Der Name ist zu lang."),
   email: z
     .string()
@@ -54,12 +58,7 @@ const schema = z.object({
     .email("Diese Mailadresse stimmt nicht.")
     .optional()
     .or(z.literal("")),
-  telefon: z
-    .string()
-    .trim()
-    .min(6, "Bitte eine Telefonnummer angeben.")
-    .max(30, "Die Nummer ist zu lang.")
-    .regex(/^[0-9+().\s/-]+$/, "Die Nummer enthält unerlaubte Zeichen."),
+  telefon: phoneNumber,
   bemerkung: z.string().trim().max(500, "Die Bemerkung ist zu lang.").optional(),
   // Serie: so viele Termine, jede Woche zur selben Zeit. 1 = nur dieser.
   wiederholen: z.coerce.number().int().min(1).max(12).default(1),
@@ -85,7 +84,7 @@ async function createManualBooking(
     zeit: formData.get("zeit"),
     name: formData.get("name"),
     email: formData.get("email") || "",
-    telefon: formData.get("telefon"),
+    telefon: rawPhoneFrom(formData),
     bemerkung: formData.get("bemerkung") || undefined,
     wiederholen: formData.get("wiederholen") || 1,
   });
@@ -151,6 +150,7 @@ async function createManualBooking(
           promotionLabel: priced.promotion?.label ?? null,
           retentionDays: env.retentionDays,
           reviewConsent: formData.get("bewertung") === "ja",
+          mustBeOffered: true,
         })
       : { error: "Dieser Termin ist nicht mehr frei. Bitte wähle einen anderen." };
 
@@ -164,6 +164,10 @@ async function createManualBooking(
 
     booked.push({ day, time: input.zeit, reference: result.reference, cancelToken: result.cancelToken });
     firstSlot ??= slot;
+    // Wer auf der Warteliste stand und angerufen hat, ist jetzt im Kurs.
+    if (lessonType.capacity > 1 && slot) {
+      await removeFromWaitlist(lessonType.id, slot.startsAt, input.email || null, input.telefon);
+    }
     await record("buchung.manuell-erstellt", { id: staffUser.id, label: staffUser.name }, {
       referenz: result.reference,
       angebot: lessonType.slug,

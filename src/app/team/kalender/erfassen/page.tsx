@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
@@ -9,6 +10,8 @@ import { formatDayLong, todayInZurich, weekdayName, zurichWeekday } from "@/lib/
 import { ManualBookingForm } from "@/components/manual-booking-form";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Termin erfassen" };
 
 type Params = Promise<{ angebot?: string; person?: string; tag?: string; zeit?: string }>;
 

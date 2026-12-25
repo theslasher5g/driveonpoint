@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
 import { CourseMoveForm } from "@/components/course-move-form";
@@ -6,9 +7,12 @@ import { courseSession } from "@/lib/course-cancel";
 import { courseShape } from "@/lib/course-move";
 import { db } from "@/lib/db";
 import { bookings } from "@/lib/db/schema";
+import { telHref } from "@/lib/phone";
 import { formatDayLong, todayInZurich, zurichDay, zurichTime } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Kurs verschieben" };
 
 type Params = Promise<{ id?: string }>;
 
@@ -43,7 +47,12 @@ export default async function KursVerschiebenPage({ searchParams }: { searchPara
   // Dieselbe Rechnung wie beim Verschieben selbst.
   const shape = await courseShape(lessonType.id, entry.startsAt, lessonType.durationMinutes);
   const withoutMail = participants.filter((participant) => !participant.customerEmail);
-  const recipients = participants.length - withoutMail.length + waiting.length;
+  // Wer die Buchung noch nicht bestätigt hat, bekommt keine Mail: die neue
+  // Zeit steht hinter dem Bestätigungslink.
+  const unconfirmed = participants.filter(
+    (participant) => participant.customerEmail && participant.status === "angefragt",
+  ).length;
+  const recipients = participants.length - withoutMail.length - unconfirmed + waiting.length;
 
   return (
     <section className="shell py-10 md:py-14">
@@ -65,6 +74,7 @@ export default async function KursVerschiebenPage({ searchParams }: { searchPara
           )}
           <p className="mt-3">
             {participants.length} {participants.length === 1 ? "Anmeldung" : "Anmeldungen"}
+            {unconfirmed > 0 && ` (${unconfirmed} unbestätigt, ohne Mail)`}
             {waiting.length > 0 && `, ${waiting.length} auf der Warteliste`}
           </p>
           {withoutMail.length > 0 && (
@@ -75,7 +85,7 @@ export default async function KursVerschiebenPage({ searchParams }: { searchPara
                   <span className="text-danger font-semibold">keine Mail, anrufen: </span>
                   {participant.customerPhone && (
                     <a
-                      href={`tel:${participant.customerPhone.replace(/\s+/g, "")}`}
+                      href={telHref(participant.customerPhone)}
                       className="nums text-signal-ink font-semibold"
                     >
                       {participant.customerPhone}

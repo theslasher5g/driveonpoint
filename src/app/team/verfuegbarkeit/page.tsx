@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
@@ -12,7 +13,7 @@ import {
   staff,
   staffLessonTypes,
 } from "@/lib/db/schema";
-import { formatDayLong, formatDayShort, todayInZurich, zurichToInstant } from "@/lib/time";
+import { formatDayLong, formatDayShort, formatTimeSpan, todayInZurich, zurichToInstant } from "@/lib/time";
 import { AvailabilityExceptionForm, OfferingDateForm } from "@/components/availability-forms";
 import {
   describeRule,
@@ -24,6 +25,8 @@ import {
 import { DeleteRuleButton, DeleteExceptionButton } from "@/components/availability-delete";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Verfügbarkeit" };
 
 const FREQUENCY_ORDER = { taeglich: 0, woechentlich: 1, monatlich: 2 } as const;
 
@@ -247,11 +250,18 @@ export default async function VerfuegbarkeitPage({
 
         {offerings.length === 0 ? (
           <p className="text-slate mt-10">
-            {target.name} ist noch keinem Angebot zugeteilt. Das lässt sich unter{" "}
-            <Link href="/team/mitarbeiter" className="font-semibold underline underline-offset-4">
-              Mitarbeitende
-            </Link>{" "}
-            einrichten.
+            {target.name} ist noch keinem Angebot zugeteilt.{" "}
+            {can(user.role, "mitarbeiter.verwalten") ? (
+              <>
+                Das lässt sich unter{" "}
+                <Link href="/team/mitarbeiter" className="font-semibold underline underline-offset-4">
+                  Mitarbeitende
+                </Link>{" "}
+                einrichten.
+              </>
+            ) : (
+              "Die Administration muss zuerst ein Angebot zuteilen."
+            )}
           </p>
         ) : (
           <div className="mt-10 space-y-14">
@@ -425,7 +435,7 @@ export default async function VerfuegbarkeitPage({
                     </span>
                     <span className="font-semibold">{formatDayLong(entry.day)}</span>
                     <span className="nums text-slate">
-                      {entry.startTime.slice(0, 5)} – {entry.endTime.slice(0, 5)}
+                      {formatTimeSpan(entry.startTime, entry.endTime, " – ")}
                     </span>
                     <span className="text-fine text-slate">
                       {entry.lessonName ?? "alle Angebote"}

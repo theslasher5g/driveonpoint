@@ -12,13 +12,14 @@
  * wieder. Nur gegen eine Entwicklungsdatenbank laufen lassen, niemals gegen
  * den laufenden Betrieb. Bei NODE_ENV=production bricht er von selbst ab.
  */
-import { and, eq, inArray, like } from "drizzle-orm";
+import { and, eq, gte, inArray, like } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
   availabilityExceptions,
   availabilityRules,
   bookings,
   lessonTypes,
+  reviewRequests,
   staff,
   staffLessonTypes,
   systemChecks,
@@ -43,6 +44,7 @@ import { fullCourseSessions, isSessionFull, notifyWaitlist, removeFromWaitlist }
 
 const MARK = "PRUEFSTAND";
 let failures = 0;
+const startedAt = new Date();
 
 /** Alles, was der Lauf angelegt hat — auch auf bestehenden Konten. */
 const createdRules: string[] = [];
@@ -89,6 +91,10 @@ function note(label: string, value: unknown) {
 async function cleanup() {
   await db.delete(bookings).where(like(bookings.customerName, `${MARK}%`));
   await db.delete(waitlistEntries).where(like(waitlistEntries.name, `${MARK}%`));
+
+  // Jede Adresse wird nur einmal um eine Bewertung gebeten, auch über das
+  // Löschen der Buchung hinaus — der nächste Lauf fände sie sonst schon gefragt.
+  await db.delete(reviewRequests).where(gte(reviewRequests.requestedAt, startedAt));
 
   // Regeln und Zuordnungen, die der Lauf auf bestehenden Konten angelegt hat.
   if (createdRules.length > 0) {

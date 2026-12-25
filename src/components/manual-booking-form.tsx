@@ -94,6 +94,9 @@ export function ManualBookingForm({
             Wiederholen
           </label>
           <select
+            // Neu aufbauen: React setzt die Auswahl nach einem Fehler sonst auf
+            // "Nur dieser Termin" zurück, und die Serie ginge verloren.
+            key={state.values?.wiederholen ?? "1"}
             id="wiederholen"
             name="wiederholen"
             className="field"

@@ -1,6 +1,6 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
 import { db } from "./db";
 import {
   availabilityExceptions,
@@ -24,9 +24,11 @@ import {
 import { courseWindows } from "./course-dates";
 import { COURSE_HORIZON_DAYS } from "./course-horizon";
 import { subtract, type Interval } from "./intervals";
+import { lockStaff, type Executor, type Tx } from "./staff-lock";
 import {
   addDays,
   fromMinutes,
+  isCalendarDay,
   minutesSinceMidnight,
   todayInZurich,
   zurichDay,
@@ -91,8 +93,12 @@ export function horizonDays(lessonType: { capacity: number }): number {
   return lessonType.capacity > 1 ? COURSE_HORIZON_DAYS : BOOKING_HORIZON_DAYS;
 }
 
-/** Liegt der Tag im online buchbaren Zeitraum dieses Angebots ab heute? */
+/**
+ * Liegt der Tag im online buchbaren Zeitraum dieses Angebots ab heute? Ein
+ * Datum, das es nicht gibt (30. Februar), nie.
+ */
 export function withinBookingHorizon(day: string, lessonType: { capacity: number }): boolean {
+  if (!isCalendarDay(day)) return false;
   const today = todayInZurich();
   return day >= today && day < addDays(today, horizonDays(lessonType));
 }
@@ -209,15 +215,28 @@ export async function findSlots(options: {
    * ganzes Jahr durchgerechnet werden — die Seiten sind öffentlich.
    */
   enough?: number;
+  /**
+   * Nur diesen Beginn prüfen, bei Einzellektionen auch ausserhalb des
+   * angezeigten Rasters. Für die letzte Kontrolle vor dem Speichern.
+   */
+  onlyAt?: Date;
+  /** In einer Transaktion: deren Verbindung statt einer weiteren. */
+  executor?: Executor;
 }): Promise<Slot[]> {
+  return mergeByStart(await collectSlots(options));
+}
+
+/** Wie findSlots, aber ein Eintrag pro Person — für das Zählen der Plätze. */
+async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<Slot[]> {
   const { lessonType } = options;
+  const executor = options.executor ?? db;
   const fromDay = options.fromDay ?? todayInZurich();
   // Kurse sind bis ein Jahr voraus buchbar (course-horizon.ts).
   const days = Math.min(options.days ?? 21, COURSE_HORIZON_DAYS);
   const untilDay = addDays(fromDay, days);
   const reachDay = addDays(untilDay, SECOND_DAY_MAX_OFFSET);
 
-  const eligible = await db
+  const eligible = await executor
     .select({ id: staff.id })
     .from(staff)
     .innerJoin(staffLessonTypes, eq(staffLessonTypes.staffId, staff.id))
@@ -233,7 +252,7 @@ export async function findSlots(options: {
   if (staffIds.length === 0) return [];
 
   const [rules, exceptions, taken, otherCourseDates] = await Promise.all([
-    db
+    executor
       .select()
       .from(availabilityRules)
       .where(
@@ -244,7 +263,7 @@ export async function findSlots(options: {
           or(isNull(availabilityRules.validUntil), gte(availabilityRules.validUntil, fromDay)),
         ),
       ),
-    db
+    executor
       .select()
       .from(availabilityExceptions)
       .where(
@@ -259,7 +278,7 @@ export async function findSlots(options: {
           lte(availabilityExceptions.day, reachDay),
         ),
       ),
-    db
+    executor
       .select({
         staffId: bookings.staffId,
         startsAt: bookings.startsAt,
@@ -288,12 +307,15 @@ export async function findSlots(options: {
     // Person steht dann im Kursraum, auch wenn sich noch niemand angemeldet
     // hat. Vorher liess sich in diese Zeit eine Fahrstunde buchen, und der
     // Kurstermin verschwand danach stillschweigend aus der Buchung.
-    courseWindows({
-      fromDay: addDays(fromDay, -SECOND_DAY_MAX_OFFSET),
-      untilDay: reachDay,
-      excludeLessonTypeId: lessonType.id,
-      staffIds,
-    }),
+    courseWindows(
+      {
+        fromDay: addDays(fromDay, -SECOND_DAY_MAX_OFFSET),
+        untilDay: reachDay,
+        excludeLessonTypeId: lessonType.id,
+        staffIds,
+      },
+      executor,
+    ),
   ]);
 
   const isGroupCourse = lessonType.capacity > 1;
@@ -301,6 +323,31 @@ export async function findSlots(options: {
     Date.now() + (options.ignoreLeadTime ? 0 : lessonType.leadTimeHours * 60 * 60 * 1000),
   );
   const result: Slot[] = [];
+  const onlyAt = options.onlyAt
+    ? { day: zurichDay(options.onlyAt), start: minutesSinceMidnight(zurichTime(options.onlyAt)) }
+    : null;
+
+  // Jede Buchung einmal auf Person, Tag und Minuten umrechnen statt für
+  // jeden Tag und jede Person von vorn.
+  const occupied = occupiedByStaffDay(taken);
+  // Mitanmeldungen gibt es nur bei Kursen; bei Einzellektionen sperrt schon
+  // cutsFor jede bestehende Buchung.
+  const sameOffering = new Map<string, Taken[]>();
+  for (const booking of taken) {
+    if (!isGroupCourse || !booking.staffId || booking.lessonTypeId !== lessonType.id) continue;
+    const list = sameOffering.get(booking.staffId);
+    if (list) list.push(booking);
+    else sameOffering.set(booking.staffId, [booking]);
+  }
+
+  // Ausgefallene Termine einer Kursserie: sie nehmen nur den Serientermin
+  // selbst weg, wie in courseWindows. Als Sperre der Person gezählt blieb
+  // auch jeder Ersatztermin unbuchbar, der sich mit ihnen überschnitt.
+  const cancelledSessions = new Set(
+    exceptions
+      .filter((exception) => exception.cancelledSession)
+      .map((exception) => `${exception.staffId}|${exception.day}|${exception.startTime.slice(0, 5)}`),
+  );
 
   /**
    * Alles, was die Person an einem Tag schon belegt: Abwesenheiten,
@@ -312,6 +359,7 @@ export async function findSlots(options: {
     const cuts: Interval[] = [];
     for (const exception of exceptions) {
       if (exception.day !== day || exception.staffId !== id || exception.available) continue;
+      if (exception.cancelledSession) continue;
       cuts.push({
         start: minutesSinceMidnight(exception.startTime),
         end: minutesSinceMidnight(exception.endTime),
@@ -319,9 +367,15 @@ export async function findSlots(options: {
     }
     // Ein Termin eines anderen Angebots blockiert die Person, sonst stünde
     // sie zur selben Zeit im Kursraum und im Auto.
-    cuts.push(
-      ...bookingCutsFor(id, day, taken, lessonType.bufferMinutes, isGroupCourse ? lessonType.id : undefined),
-    );
+    for (const booking of occupied.get(`${id}|${day}`) ?? []) {
+      // Anmeldungen zu genau diesem Kurs sind die Mitfahrenden, die keinen
+      // zweiten Block belegen. Ihre Plätze zählt pushSlot.
+      if (isGroupCourse && booking.lessonTypeId === lessonType.id) continue;
+      // Die grössere der beiden Pausen gewinnt: die des bestehenden Termins
+      // und die des gesuchten Angebots.
+      const pause = Math.max(lessonType.bufferMinutes, booking.bufferMinutes);
+      cuts.push({ start: booking.start - pause, end: booking.end + pause });
+    }
     for (const course of otherCourseDates) {
       if (course.staffId !== id) continue;
       const pause = Math.max(lessonType.bufferMinutes, course.bufferMinutes);
@@ -360,10 +414,8 @@ export async function findSlots(options: {
     // Absagen, Verschieben und Warteliste fanden ihn dann nicht mehr.
     if (isGroupCourse) {
       const sessions: { staffId: string; start: string; end: string; second: SecondPart | null }[] = [];
-      for (const rule of rules) {
-        if (!ruleAppliesOn(rule, day, weekday)) continue;
-        sessions.push({ staffId: rule.staffId, start: rule.startTime, end: rule.endTime, second: secondPartOf(rule, day) });
-      }
+      // Einzelne Daten zuerst: gibt es zum selben Beginn beides, gilt das
+      // ausdrücklich eingetragene Datum, wie in courseWindows.
       for (const exception of exceptions) {
         // Ein alter Eintrag "zusätzlich frei für alle Angebote" erzeugt
         // keinen Kurstermin.
@@ -375,11 +427,17 @@ export async function findSlots(options: {
           second: secondPartOf(exception, day),
         });
       }
+      for (const rule of rules) {
+        if (!ruleAppliesOn(rule, day, weekday)) continue;
+        if (cancelledSessions.has(`${rule.staffId}|${day}|${rule.startTime.slice(0, 5)}`)) continue;
+        sessions.push({ staffId: rule.staffId, start: rule.startTime, end: rule.endTime, second: secondPartOf(rule, day) });
+      }
       // Derselbe Kurstermin zweimal eingetragen zählt einmal, sonst
       // verdoppelten sich die freien Plätze in der Anzeige.
       const seen = new Set<string>();
       for (const session of sessions) {
         const start = minutesSinceMidnight(session.start);
+        if (onlyAt && (onlyAt.day !== day || onlyAt.start !== start)) continue;
         const key = `${session.staffId}|${start}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -397,7 +455,7 @@ export async function findSlots(options: {
         ) {
           continue;
         }
-        pushSlot(result, day, start, lessonType, [session.staffId], taken, earliest, end, second);
+        pushSlot(result, day, start, lessonType, session.staffId, sameOffering, earliest, end, second);
       }
       continue;
     }
@@ -425,63 +483,63 @@ export async function findSlots(options: {
       const free = subtract(blocks, cutsFor(id, day));
       const step = lessonType.durationMinutes + lessonType.bufferMinutes;
       for (const window of free) {
+        if (onlyAt) {
+          const fits = onlyAt.start >= window.start && onlyAt.start + lessonType.durationMinutes <= window.end;
+          if (onlyAt.day === day && fits) {
+            pushSlot(result, day, onlyAt.start, lessonType, id, sameOffering, earliest);
+          }
+          continue;
+        }
         for (
           let start = window.start;
           start + lessonType.durationMinutes <= window.end;
           start += step
         ) {
-          pushSlot(result, day, start, lessonType, [id], taken, earliest);
+          pushSlot(result, day, start, lessonType, id, sameOffering, earliest);
         }
       }
     }
   }
 
-  return mergeByStart(result);
+  return result;
 }
 
-/**
- * Belegte Zeiten einer Person an einem Tag, inklusive Pause davor und danach.
- *
- * `sharedLessonTypeId` nimmt die Anmeldungen zu genau diesem Angebot aus:
- * bei einem Gruppenkurs sind das die Mitfahrenden desselben Kurses, die
- * keinen zweiten Block belegen. Ihre Kapazität wird in `pushSlot` gezählt.
- */
-function bookingCutsFor(
-  staffId: string,
-  day: string,
-  taken: {
-    staffId: string | null;
-    startsAt: Date;
-    endsAt: Date;
-    secondStartsAt: Date | null;
-    secondEndsAt: Date | null;
-    lessonTypeId: string | null;
-    bufferMinutes: number | null;
-  }[],
-  bufferMinutes: number,
-  sharedLessonTypeId?: string,
-): Interval[] {
-  const cuts: Interval[] = [];
-  for (const booking of taken) {
-    if (booking.staffId !== staffId) continue;
-    if (sharedLessonTypeId && booking.lessonTypeId === sharedLessonTypeId) continue;
+/** Eine bestehende Buchung, wie die Terminsuche sie braucht. */
+type Taken = {
+  staffId: string | null;
+  startsAt: Date;
+  endsAt: Date;
+  secondStartsAt: Date | null;
+  secondEndsAt: Date | null;
+  lessonTypeId: string | null;
+  bufferMinutes: number | null;
+};
 
-    // Die grössere der beiden Pausen gewinnt: die des bestehenden Termins
-    // und die des gesuchten Angebots.
-    const pause = Math.max(bufferMinutes, booking.bufferMinutes ?? 0);
+type Occupied = Interval & { lessonTypeId: string | null; bufferMinutes: number };
+
+/** Belegte Zeiten je Person und Tag ("id|2027-03-01"), noch ohne Pause. */
+function occupiedByStaffDay(taken: Taken[]): Map<string, Occupied[]> {
+  const byKey = new Map<string, Occupied[]>();
+  for (const booking of taken) {
     const parts: [Date, Date][] = [[booking.startsAt, booking.endsAt]];
     // Der 2. Kurstag eines Kurses belegt die Person ebenso.
     if (booking.secondStartsAt && booking.secondEndsAt) {
       parts.push([booking.secondStartsAt, booking.secondEndsAt]);
     }
     for (const [from, to] of parts) {
-      if (zurichDay(from) !== day) continue;
-      const start = minutesSinceMidnight(zurichTime(from));
-      const end = minutesSinceMidnight(zurichTime(to));
-      cuts.push({ start: start - pause, end: end + pause });
+      const key = `${booking.staffId}|${zurichDay(from)}`;
+      const entry = {
+        start: minutesSinceMidnight(zurichTime(from)),
+        end: minutesSinceMidnight(zurichTime(to)),
+        lessonTypeId: booking.lessonTypeId,
+        bufferMinutes: booking.bufferMinutes ?? 0,
+      };
+      const list = byKey.get(key);
+      if (list) list.push(entry);
+      else byKey.set(key, [entry]);
     }
   }
-  return cuts;
+  return byKey;
 }
 
 function pushSlot(
@@ -489,15 +547,9 @@ function pushSlot(
   day: string,
   startMinutes: number,
   lessonType: LessonType,
-  staffIds: string[],
-  taken: {
-    staffId: string | null;
-    startsAt: Date;
-    endsAt: Date;
-    secondStartsAt: Date | null;
-    secondEndsAt: Date | null;
-    lessonTypeId: string | null;
-  }[],
+  staffId: string,
+  /** Kurse: Anmeldungen zum selben Angebot, je Person. */
+  sameOfferingByStaff: Map<string, Taken[]>,
   earliest: Date,
   /** Kurse: Ende des eingetragenen Kurstermins statt der festen Dauer. */
   endMinutes?: number,
@@ -514,9 +566,7 @@ function pushSlot(
       ? zurichToInstant(day, fromMinutes(endMinutes))
       : new Date(startsAt.getTime() + lessonType.durationMinutes * 60_000);
 
-  const sameOffering = taken.filter(
-    (b) => b.lessonTypeId === lessonType.id && staffIds.includes(b.staffId ?? ""),
-  );
+  const sameOffering = sameOfferingByStaff.get(staffId) ?? [];
 
   // Ein Kurs desselben Angebots zu einer anderen Zeit ist kein belegter Platz,
   // sondern ein überschneidender Termin — etwa ein zweiter VKU am selben Abend.
@@ -548,7 +598,7 @@ function pushSlot(
     time,
     startsAt,
     endsAt,
-    staffIds,
+    staffIds: [staffId],
     seatsLeft,
     second: second
       ? {
@@ -562,24 +612,69 @@ function pushSlot(
   });
 }
 
-/** Gleiche Startzeit bei mehreren Personen zu einem Eintrag zusammenfassen. */
+/** Dauert der Termin gleich lang und hat er denselben 2. Kurstag? */
+function sameShape(
+  a: { endsAt: Date; second?: { startsAt: Date; endsAt: Date } | null },
+  b: { endsAt: Date; second?: { startsAt: Date; endsAt: Date } | null },
+): boolean {
+  return (
+    a.endsAt.getTime() === b.endsAt.getTime() &&
+    a.second?.startsAt.getTime() === b.second?.startsAt.getTime() &&
+    a.second?.endsAt.getTime() === b.second?.endsAt.getTime()
+  );
+}
+
+/**
+ * Gleiche Startzeit bei mehreren Personen zu einem Eintrag zusammenfassen.
+ *
+ * Nur, wenn der Termin bei beiden derselbe ist: geben zwei Personen zur
+ * selben Zeit einen Kurs mit verschiedenem Ende oder 2. Kurstag, bekäme die
+ * Kundschaft sonst die Zeiten der einen und den Platz bei der anderen.
+ * Gewählt wird ein Termin über Tag und Beginn, darum steht zu jedem Beginn
+ * nur einer: zuerst der mit dem früheren Schluss, danach der andere. Die
+ * feste Reihenfolge sorgt dafür, dass beim Absenden derselbe gilt wie in
+ * der Anzeige.
+ */
 function mergeByStart(slots: Slot[]): Slot[] {
   const byKey = new Map<string, Slot>();
+  const lastEnd = (slot: Slot) => (slot.second?.endsAt ?? slot.endsAt).getTime();
+  const sorted = [...slots].sort(
+    (a, b) =>
+      a.startsAt.getTime() - b.startsAt.getTime() ||
+      lastEnd(a) - lastEnd(b) ||
+      a.endsAt.getTime() - b.endsAt.getTime(),
+  );
 
-  for (const slot of slots) {
+  for (const slot of sorted) {
     const key = `${slot.day}T${slot.time}`;
     const existing = byKey.get(key);
-    if (existing) {
+    if (!existing) {
+      byKey.set(key, { ...slot, staffIds: [...slot.staffIds] });
+    } else if (sameShape(existing, slot)) {
       for (const id of slot.staffIds) {
         if (!existing.staffIds.includes(id)) existing.staffIds.push(id);
       }
       existing.seatsLeft += slot.seatsLeft;
-    } else {
-      byKey.set(key, { ...slot, staffIds: [...slot.staffIds] });
     }
   }
 
-  return [...byKey.values()].sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
+  return [...byKey.values()];
+}
+
+/**
+ * Freie Plätze eines Kurstermins über alle Personen, die ihn geben — ohne
+ * Vorlaufzeit, weil auch kurzfristig ein Platz frei werden kann. Null auch
+ * dann, wenn es den Kurstermin nicht mehr gibt.
+ */
+export async function freeSeatsAt(lessonType: LessonType, startsAt: Date): Promise<number> {
+  const slots = await collectSlots({
+    lessonType,
+    fromDay: zurichDay(startsAt),
+    days: 1,
+    onlyAt: startsAt,
+    ignoreLeadTime: true,
+  });
+  return slots.reduce((sum, slot) => sum + slot.seatsLeft, 0);
 }
 
 /** Für den Aufmacher der Startseite: der nächste freie Termin überhaupt. */
@@ -598,12 +693,27 @@ export async function nextFreeSlot(): Promise<{ slot: Slot; lessonType: LessonTy
   return best;
 }
 
+/**
+ * Kurzes Kürzel für Mails und Telefon. Sechs Zeichen; ältere Buchungen haben
+ * noch vier — bei gut einer Million Möglichkeiten traf ein neues Kürzel mit
+ * den Jahren immer öfter ein vergebenes.
+ */
 export function newReference(): string {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const bytes = randomBytes(4);
+  const bytes = randomBytes(6);
   let code = "";
   for (const byte of bytes) code += alphabet[byte % alphabet.length];
   return `DOP-${code}`;
+}
+
+/** Ist die Buchung nur am schon vergebenen Kürzel gescheitert? */
+function isReferenceTaken(error: unknown): boolean {
+  // Drizzle verpackt den Fehler der Datenbank, das Original steht in `cause`.
+  for (let current = error; current instanceof Error; current = current.cause) {
+    const detail = current as Error & { code?: string; constraint?: string };
+    if (detail.code === "23505") return detail.constraint === "bookings_reference_unique";
+  }
+  return false;
 }
 
 export function newCancelToken(): string {
@@ -614,13 +724,6 @@ export function newCancelToken(): string {
 export function newConfirmToken(): string {
   return randomBytes(24).toString("base64url");
 }
-
-/**
- * Legt den Termin an. Die Prüfung auf Doppelbuchung passiert in derselben
- * Transaktion wie das Einfügen — sonst könnten zwei gleichzeitige Anfragen
- * beide den letzten freien Platz bekommen.
- */
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
  * Letzte, gesperrte Kontrolle vor dem Speichern: hält der gewählte Platz
@@ -640,7 +743,7 @@ async function clashesInLock(
     excludeBookingId?: string;
   },
 ): Promise<boolean> {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.staffId}))`);
+  await lockStaff(tx, [input.staffId]);
 
   // Dieselbe Regel wie in findSlots, inklusive Pause: vorher prüfte diese
   // letzte, gesperrte Kontrolle nur die reine Überschneidung. Kamen zwei
@@ -720,6 +823,39 @@ async function clashesInLock(
 }
 
 /**
+ * Gibt es den gewählten Termin noch? Unter der Sperre geprüft: zwischen
+ * Auswahl und Speichern kann der Kurs abgesagt oder verschoben, die Zeit
+ * gestrichen oder eine Abwesenheit eingetragen worden sein. Ohne diese
+ * Kontrolle blieb eine Anmeldung auf einem abgesagten Kurs stehen.
+ */
+async function stillOffered(
+  tx: Tx,
+  input: {
+    lessonType: LessonType;
+    staffId: string;
+    startsAt: Date;
+    endsAt: Date;
+    second: { startsAt: Date; endsAt: Date } | null;
+    excludeBookingId?: string;
+  },
+): Promise<boolean> {
+  const slots = await collectSlots({
+    lessonType: input.lessonType,
+    fromDay: zurichDay(input.startsAt),
+    days: 1,
+    staffId: input.staffId,
+    excludeBookingId: input.excludeBookingId,
+    ignoreLeadTime: true,
+    onlyAt: input.startsAt,
+    executor: tx,
+  });
+  return slots.some((slot) => sameShape(slot, input));
+}
+
+const NOT_FREE = "Dieser Termin ist nicht mehr frei. Bitte wähle einen anderen.";
+const JUST_TAKEN = "Dieser Termin wurde eben vergeben. Bitte wähle einen anderen.";
+
+/**
  * Verlegt einen bestehenden Termin — Referenz, Absagelink und Kundendaten
  * bleiben. Prüft unter derselben Sperre wie eine neue Buchung, damit zwei
  * gleichzeitige Wünsche nicht denselben Platz bekommen.
@@ -735,6 +871,17 @@ export async function moveBooking(input: {
   retentionDays: number;
   /** Verschiebt die Fahrschule, darf die Kundschaft danach kostenlos absagen. */
   movedBy: "kundschaft" | "fahrschule";
+  /**
+   * Bisheriger Beginn. Hat ihn inzwischen jemand anders verschoben, wird
+   * nichts geändert — sonst überschriebe der eine die neue Zeit des anderen.
+   */
+  expectedStartsAt?: Date;
+  /**
+   * Muss die neue Zeit angeboten sein (Verfügbarkeit, Kurstermin)? Ohne
+   * Angabe nur, wenn die Kundschaft selbst verschiebt; das Team darf einen
+   * Termin auch ausserhalb der eingetragenen Zeiten legen.
+   */
+  mustBeOffered?: boolean;
 }): Promise<{ ok: true } | { error: string }> {
   const endsAt =
     input.endsAt ?? new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000);
@@ -745,20 +892,20 @@ export async function moveBooking(input: {
   );
 
   try {
-    const moved = await db.transaction(async (tx) => {
-      if (
-        await clashesInLock(tx, {
-          lessonType: input.lessonType,
-          staffId: input.staffId,
-          startsAt: input.startsAt,
-          endsAt,
-          second,
-          excludeBookingId: input.bookingId,
-        })
-      ) {
-        return false;
+    return await db.transaction(async (tx) => {
+      const target = {
+        lessonType: input.lessonType,
+        staffId: input.staffId,
+        startsAt: input.startsAt,
+        endsAt,
+        second,
+        excludeBookingId: input.bookingId,
+      };
+      if (await clashesInLock(tx, target)) return { error: JUST_TAKEN };
+      if ((input.mustBeOffered ?? input.movedBy === "kundschaft") && !(await stillOffered(tx, target))) {
+        return { error: NOT_FREE };
       }
-      await tx
+      const moved = await tx
         .update(bookings)
         // Neue Zeit, neue Erinnerung: die alte ging (falls schon verschickt)
         // noch an den früheren Termin.
@@ -774,18 +921,31 @@ export async function moveBooking(input: {
           movedBy: input.movedBy,
           updatedAt: new Date(),
         })
-        .where(eq(bookings.id, input.bookingId));
-      return true;
+        // Nur ein Termin, der noch steht: wurde er im selben Moment
+        // abgesagt, meldete das Verschieben sonst trotzdem Erfolg.
+        .where(
+          and(
+            eq(bookings.id, input.bookingId),
+            occupiesTime(),
+            input.expectedStartsAt ? eq(bookings.startsAt, input.expectedStartsAt) : undefined,
+          ),
+        )
+        .returning({ id: bookings.id });
+      return moved.length > 0
+        ? { ok: true as const }
+        : { error: "Dieser Termin wurde inzwischen abgesagt oder verschoben. Bitte lade die Seite neu." };
     });
-    return moved
-      ? { ok: true }
-      : { error: "Dieser Termin wurde eben vergeben. Bitte wähle einen anderen." };
   } catch (error) {
     console.error("Termin konnte nicht verschoben werden:", error);
     return { error: "Der Termin konnte nicht verschoben werden. Bitte versuche es erneut." };
   }
 }
 
+/**
+ * Legt den Termin an. Die Prüfung auf Doppelbuchung passiert in derselben
+ * Transaktion wie das Einfügen — sonst könnten zwei gleichzeitige Anfragen
+ * beide den letzten freien Platz bekommen.
+ */
 export async function createBooking(input: {
   lessonType: LessonType;
   staffId: string;
@@ -808,11 +968,17 @@ export async function createBooking(input: {
   /** Kurse: Ende und 2. Kurstag aus dem gewählten Kurstermin (Slot). */
   endsAt?: Date;
   second?: { startsAt: Date; endsAt: Date } | null;
+  /**
+   * Muss die Zeit angeboten sein (Verfügbarkeit, Kurstermin)? Ohne Angabe
+   * nur bei Online-Buchungen; das Team darf auch ausserhalb der
+   * eingetragenen Zeiten einen Termin erfassen.
+   */
+  mustBeOffered?: boolean;
 }): Promise<{ reference: string; cancelToken: string } | { error: string }> {
   const endsAt =
     input.endsAt ?? new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000);
   const second = input.second ?? null;
-  const reference = newReference();
+  const mustBeOffered = input.mustBeOffered ?? input.confirmation !== undefined;
   const cancelToken = newCancelToken();
   // Aufbewahrt wird ab dem letzten Kurstag.
   const lastEnd = second?.endsAt ?? endsAt;
@@ -820,16 +986,17 @@ export async function createBooking(input: {
     Math.max(lastEnd.getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
   );
 
-  try {
-    const created = await db.transaction(async (tx) => {
-      const clash = await clashesInLock(tx, {
+  const save = (reference: string) =>
+    db.transaction(async (tx) => {
+      const target = {
         lessonType: input.lessonType,
         staffId: input.staffId,
         startsAt: input.startsAt,
         endsAt,
         second,
-      });
-      if (clash) return null;
+      };
+      if (await clashesInLock(tx, target)) return { error: JUST_TAKEN };
+      if (mustBeOffered && !(await stillOffered(tx, target))) return { error: NOT_FREE };
 
       await tx.insert(bookings).values({
         reference,
@@ -857,10 +1024,15 @@ export async function createBooking(input: {
       return { reference, cancelToken };
     });
 
-    if (!created) {
-      return { error: "Dieser Termin wurde eben vergeben. Bitte wähle einen anderen." };
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await save(newReference());
+      } catch (error) {
+        // Das Kürzel gibt es schon: mit einem neuen noch einmal.
+        if (attempt >= 5 || !isReferenceTaken(error)) throw error;
+      }
     }
-    return created;
   } catch (error) {
     console.error("Termin konnte nicht gespeichert werden:", error);
     return { error: "Der Termin konnte nicht gespeichert werden. Bitte versuche es erneut." };

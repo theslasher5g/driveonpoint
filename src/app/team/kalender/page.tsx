@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
@@ -11,6 +12,8 @@ import { WeekView } from "./week-view";
 
 export const dynamic = "force-dynamic";
 
+export const metadata: Metadata = { title: "Kalender" };
+
 type Params = {
   ansicht?: string;
   monat?: string;
@@ -20,6 +23,8 @@ type Params = {
   serie?: string;
   uebersprungen?: string;
   verschoben?: string;
+  abgesagt?: string;
+  mail?: string;
   kursAbgesagt?: string;
   kursVerschoben?: string;
   bewertung?: string;
@@ -96,6 +101,7 @@ export default async function KalenderPage({
             Termin {params.verschoben} verschoben.
           </p>
         )}
+        {params.abgesagt && <CancelledNotice reference={params.abgesagt} mail={params.mail} />}
         {params.bewertung && /^\d+-\d+-\d+-\d+-\d+$/.test(params.bewertung) && (
           <ReviewNotice summary={params.bewertung} />
         )}
@@ -258,6 +264,29 @@ export default async function KalenderPage({
         </div>
       </div>
     </section>
+  );
+}
+
+/** Rückmeldung nach dem Absagen: ob die Kundschaft Bescheid weiss oder jemand anrufen muss. */
+function CancelledNotice({ reference, mail }: { reference: string; mail?: string }) {
+  const outcome: Record<string, string> = {
+    ja: "Die Kundschaft ist per Mail informiert.",
+    keine: "Es ist keine Mailadresse hinterlegt — bitte ruf die Person an.",
+    fehler: "Die Mail konnte nicht verschickt werden — bitte ruf die Person an.",
+    vorbei: "Er hatte schon begonnen, darum ging keine Mail raus.",
+  };
+  if (mail === "schon") {
+    return (
+      <p role="status" className="notice notice-warn mb-6">
+        Termin {reference} war schon abgesagt.
+      </p>
+    );
+  }
+  const call = mail === "keine" || mail === "fehler";
+  return (
+    <p role="status" className={`notice ${call ? "notice-warn" : "notice-success"} mb-6`}>
+      Termin {reference} abgesagt. {outcome[mail ?? ""]}
+    </p>
   );
 }
 

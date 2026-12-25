@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { SecondDayLine } from "@/components/second-day";
 import { eq } from "drizzle-orm";
@@ -9,6 +10,8 @@ import { formatDayLong, todayInZurich, zurichDay, zurichTime } from "@/lib/time"
 import { RescheduleConfirmForm } from "@/components/reschedule-confirm-form";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Termin verschieben" };
 
 type Params = Promise<{ id?: string; tag?: string; zeit?: string }>;
 
@@ -50,6 +53,19 @@ export default async function VerschiebenPage({ searchParams }: { searchParams: 
       <section className="shell py-10 md:py-14">
         <div className="lane max-w-2xl">
           <p className="notice notice-error">Dieser Termin lässt sich nicht verschieben.</p>
+        </div>
+      </section>
+    );
+  }
+
+  if (entry.startsAt.getTime() <= Date.now()) {
+    return (
+      <section className="shell py-10 md:py-14">
+        <div className="lane max-w-2xl">
+          <p className="notice notice-error">
+            Dieser Termin hat schon begonnen und lässt sich nicht mehr verschieben. Erfasse
+            stattdessen einen neuen Termin.
+          </p>
         </div>
       </section>
     );

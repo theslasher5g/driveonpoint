@@ -10,6 +10,7 @@ import {
   staff,
   staffLessonTypes,
 } from "./db/schema";
+import type { Executor } from "./staff-lock";
 import { addDays, zurichDay, zurichTime, zurichWeekday } from "./time";
 
 /**
@@ -19,6 +20,9 @@ import { addDays, zurichDay, zurichTime, zurichWeekday } from "./time";
  * `cancelledSession`. Hier kommen die drei zusammen, damit Buchung,
  * Warteliste, Sperre anderer Angebote und Hinweismails dieselben
  * Kurstermine sehen.
+ *
+ * Der Ausfall gilt nur für den Termin der Serie. Trägt jemand denselben Tag
+ * danach als einzelnes Datum ein, ist das ein neuer, buchbarer Kurstermin.
  */
 
 export type CourseWindow = {
@@ -45,10 +49,10 @@ type Query = {
   bookableOnly?: boolean;
 };
 
-export async function courseWindows(query: Query): Promise<CourseWindow[]> {
+export async function courseWindows(query: Query, executor: Executor = db): Promise<CourseWindow[]> {
   if (query.staffIds && query.staffIds.length === 0) return [];
 
-  const courses = await db
+  const courses = await executor
     .select({ id: lessonTypes.id, bufferMinutes: lessonTypes.bufferMinutes })
     .from(lessonTypes)
     .where(
@@ -65,7 +69,7 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
 
   const staffFilter = query.staffIds ?? null;
   const [dates, rules, eligible] = await Promise.all([
-    db
+    executor
       .select({
         staffId: availabilityExceptions.staffId,
         lessonTypeId: availabilityExceptions.lessonTypeId,
@@ -87,7 +91,7 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
           lte(availabilityExceptions.day, query.untilDay),
         ),
       ),
-    db
+    executor
       .select()
       .from(availabilityRules)
       .where(
@@ -99,7 +103,7 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
         ),
       ),
     query.bookableOnly
-      ? db
+      ? executor
           .select({ staffId: staffLessonTypes.staffId, lessonTypeId: staffLessonTypes.lessonTypeId })
           .from(staffLessonTypes)
           .innerJoin(staff, eq(staff.id, staffLessonTypes.staffId))
@@ -127,7 +131,7 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
   ) => {
     const start = startTime.slice(0, 5);
     const id = key(staffId, lessonTypeId, day, start);
-    if (cancelled.has(id) || windows.has(id)) return;
+    if (windows.has(id)) return;
     if (allowed && !allowed.has(`${staffId}|${lessonTypeId}`)) return;
     windows.set(id, {
       staffId,
@@ -147,7 +151,10 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
     for (let day = query.fromDay; day <= query.untilDay; day = addDays(day, 1)) {
       const weekday = zurichWeekday(day);
       for (const rule of rules) {
-        if (ruleAppliesOn(rule, day, weekday)) {
+        if (
+          ruleAppliesOn(rule, day, weekday) &&
+          !cancelled.has(key(rule.staffId, rule.lessonTypeId, day, rule.startTime.slice(0, 5)))
+        ) {
           add(rule.staffId, rule.lessonTypeId, day, rule.startTime, rule.endTime, rule);
         }
       }
@@ -164,9 +171,14 @@ export async function courseWindows(query: Query): Promise<CourseWindow[]> {
  * diesem Tag zu dieser Zeit einen Termin ergeben — für Absagen und
  * Verschieben, die je nach Quelle anders vorgehen.
  */
-export async function sessionSources(lessonTypeId: string, day: string, time: string) {
+export async function sessionSources(
+  lessonTypeId: string,
+  day: string,
+  time: string,
+  executor: Executor = db,
+) {
   const [dates, rules, cancelled] = await Promise.all([
-    db
+    executor
       .select()
       .from(availabilityExceptions)
       .where(
@@ -177,8 +189,8 @@ export async function sessionSources(lessonTypeId: string, day: string, time: st
           eq(availabilityExceptions.available, true),
         ),
       ),
-    db.select().from(availabilityRules).where(eq(availabilityRules.lessonTypeId, lessonTypeId)),
-    db
+    executor.select().from(availabilityRules).where(eq(availabilityRules.lessonTypeId, lessonTypeId)),
+    executor
       .select({ staffId: availabilityExceptions.staffId })
       .from(availabilityExceptions)
       .where(
@@ -202,8 +214,6 @@ export async function sessionSources(lessonTypeId: string, day: string, time: st
     ),
   };
 }
-
-type Executor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 /**
  * Bevor eine Kursserie verschwindet (gelöscht oder das Angebot der Person

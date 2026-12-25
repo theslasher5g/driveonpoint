@@ -17,7 +17,7 @@
  * ACHTUNG: schreibt in die Datenbank unter DATABASE_URL und räumt am Ende
  * auf. Nur gegen eine Entwicklungsdatenbank laufen lassen.
  */
-import { createServer, type Socket } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { and, eq, inArray, like, ne } from "drizzle-orm";
 
 import { db, pool } from "@/lib/db";
@@ -32,7 +32,10 @@ import {
   staffLessonTypes,
   waitlistEntries,
 } from "@/lib/db/schema";
-import { createBooking, findSlots, horizonDays, lessonTypeBySlug, occupiesTime } from "@/lib/booking";
+import { createBooking, findSlots, horizonDays, lessonTypeBySlug, moveBooking, newConfirmToken, occupiesTime, withinBookingHorizon } from "@/lib/booking";
+import { cancelCourseSession } from "@/lib/course-cancel";
+import { moveCourseSession } from "@/lib/course-move";
+import { fullCourseSessions, isSessionFull, notifyWaitlist } from "@/lib/waitlist";
 import { courseWindows } from "@/lib/course-dates";
 import { ruleAppliesOn } from "@/lib/availability-rules";
 import { deleteExpiredRequests } from "@/lib/reminders";
@@ -50,9 +53,9 @@ import { RedirectSignal } from "./stubs/next-navigation";
 
 // Mailversand an den Empfänger unten. Gelesen wird die Umgebung erst beim
 // ersten Versand (lib/mail baut den Transport dann), deshalb genügt es hier.
-const SMTP_PORT = 2526;
+// Der Port ist der nächste freie (siehe main), damit zwei Läufe nebeneinander
+// gehen.
 process.env.SMTP_HOST = "127.0.0.1";
-process.env.SMTP_PORT = String(SMTP_PORT);
 process.env.SMTP_SECURE = "false";
 
 const MARK = "SIMULATION";
@@ -309,7 +312,8 @@ async function main() {
     console.error("Die Simulation legt Testdaten an und läuft nicht mit NODE_ENV=production.");
     process.exit(1);
   }
-  await new Promise<void>((resolve) => smtp.listen(SMTP_PORT, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => smtp.listen(0, "127.0.0.1", resolve));
+  process.env.SMTP_PORT = String((smtp.address() as AddressInfo).port);
   await cleanup();
 
   const fahrstunde = (await lessonTypeBySlug("fahrstunde"))!;
@@ -711,20 +715,20 @@ async function main() {
     } else console.log("  ..    kein Termin in den nächsten 24 h frei, übersprungen");
   }
 
-  // 3k — Rate-Limit: 6. Buchung derselben Adresse in einer Stunde wird abgewiesen.
+  // 3k — Rate-Limit: 13. Buchung derselben Adresse in einer Stunde wird abgewiesen.
   {
     const ip = "10.247.0.1";
     const day = addDays(today, 12);
-    const free = await findSlots({ lessonType: fahrstunde, fromDay: day, days: 3 });
+    const free = await findSlots({ lessonType: fahrstunde, fromDay: day, days: 8 });
     let ok = 0;
     let lastError = "";
-    for (let i = 0; i < 6 && i < free.length; i += 1) {
+    for (let i = 0; i < 13 && i < free.length; i += 1) {
       const customer = { ...newCustomer(), ip };
-      const { outcome } = await bookOnline("fahrstunde", free[i * 2]?.day ?? free[i].day, free[i * 2]?.time ?? free[i].time, customer);
+      const { outcome } = await bookOnline("fahrstunde", free[i].day, free[i].time, customer);
       if (outcome.redirect) ok += 1;
       else lastError = (outcome.result as { error?: string })?.error ?? "";
     }
-    check("höchstens 5 Buchungen pro Stunde und Adresse", ok === 5 && lastError.includes("Zu viele"), { ok, lastError });
+    check("höchstens 12 Buchungen pro Stunde und Adresse", ok === 12 && lastError.includes("Zu viele"), { ok, lastError });
   }
 
   // 3l — Zeitumstellung: Kurstermine an den Umstellungstagen liegen auf der Wanduhrzeit.
@@ -852,6 +856,310 @@ async function main() {
   }
 
   await checkInvariants("Sonderfälle");
+
+  // =====================================================================
+  console.log("\nTEIL 4 — Kurse ändern, während gebucht wird");
+  // =====================================================================
+  {
+    const D = await makeStaff("Dora");
+    const E = await makeStaff("Emil");
+    staffIds.push(D.id, E.id);
+    for (const id of [D.id, E.id]) {
+      await offer(id, vku.id);
+      await offer(id, fahrstunde.id);
+    }
+    // Weit genug weg von den Kursen oben, jede Prüfung in ihrer eigenen Woche.
+    const week = (n: number) => addDays(firstMonday, 7 * (12 + n));
+    const vkuAt = async (day: string, staffId = D.id) =>
+      (await findSlots({ lessonType: vku, fromDay: day, days: 1, staffId, ignoreLeadTime: true })).map((slot) => slot.time);
+    const courseDate = (staffId: string, day: string, from: string, to: string, extra: Partial<typeof availabilityExceptions.$inferInsert> = {}) =>
+      exception({ staffId, lessonTypeId: vku.id, day, startTime: from, endTime: to, available: true, ...extra });
+    const enrol = (staffId: string, startsAt: Date, endsAt: Date, extra: Partial<Parameters<typeof createBooking>[0]> = {}) => {
+      const person = newCustomer();
+      return createBooking({
+        lessonType: vku,
+        staffId,
+        startsAt,
+        endsAt,
+        customerName: person.name,
+        customerEmail: person.email,
+        customerPhone: person.telefon,
+        priceRappen: 100,
+        retentionDays: 30,
+        ...extra,
+      });
+    };
+    const online = () => ({ confirmation: { token: newConfirmToken(), expiresAt: new Date(Date.now() + 3_600_000) } });
+    const at = (startsAt: Date) =>
+      db.select().from(bookings).where(and(eq(bookings.lessonTypeId, vku.id), eq(bookings.startsAt, startsAt), inArray(bookings.staffId, [D.id, E.id]), occupiesTime()));
+    const wait = async (startsAt: Date, values: Partial<typeof waitlistEntries.$inferInsert> = {}) => {
+      const person = newCustomer();
+      const [row] = await db
+        .insert(waitlistEntries)
+        .values({ lessonTypeId: vku.id, startsAt, name: person.name, email: person.email, phone: "+41 79 555 00 11", token: newConfirmToken(), ...values })
+        .returning();
+      return row;
+    };
+    const mailsTo = (email: string) => mails.filter((mail) => mail.to === email).length;
+
+    // 4a — Ausgefallener Serientermin sperrt nur sich selbst.
+    await rule(D.id, vku.id, 1, "18:00", "21:00", { validFrom: week(0), validUntil: week(1) });
+    await cancelCourseSession({ lessonTypeId: vku.id, startsAt: zurichToInstant(week(0), "18:00"), message: null });
+    check("abgesagter Serientermin ist nicht mehr buchbar", (await vkuAt(week(0))).length === 0);
+    await courseDate(D.id, week(0), "17:30", "20:30");
+    check("Ersatzkurs, der den abgesagten überschneidet, ist buchbar", (await vkuAt(week(0))).join() === "17:30", await vkuAt(week(0)));
+    await db.delete(availabilityExceptions).where(and(eq(availabilityExceptions.staffId, D.id), eq(availabilityExceptions.available, true)));
+    await run(() => verfuegbarkeit.addOfferingDateAction({}, form({ person: D.id, lessonTypeId: vku.id, tag: week(0), von: "18:00", bis: "21:00" })));
+    check("abgesagtes Datum neu eingetragen: wieder buchbar", (await vkuAt(week(0))).join() === "18:00", await vkuAt(week(0)));
+    const sameDay = await moveCourseSession({ lessonTypeId: vku.id, startsAt: zurichToInstant(week(1), "18:00"), newDay: week(1), newTime: "19:00", message: null });
+    check("Serientermin am selben Tag verschoben: zur neuen Zeit buchbar", "ok" in sameDay && (await vkuAt(week(1))).join() === "19:00", [sameDay, await vkuAt(week(1))]);
+
+    // 4b — Absage und Umzug gegen gleichzeitige Online-Buchungen.
+    for (let round = 0; round < 4; round += 1) {
+      const day = addDays(week(2), round);
+      await courseDate(D.id, day, "18:00", "21:00");
+      const startsAt = zurichToInstant(day, "18:00");
+      const endsAt = zurichToInstant(day, "21:00");
+      await enrol(D.id, startsAt, endsAt);
+      const [cancelled] = await Promise.all([
+        cancelCourseSession({ lessonTypeId: vku.id, startsAt, message: null }),
+        ...Array.from({ length: 6 }, () => enrol(D.id, startsAt, endsAt, online())),
+      ]);
+      const left = await at(startsAt);
+      check(`Kurs absagen, während sechs buchen (${round + 1}): niemand bleibt auf dem abgesagten Kurs`, left.length === 0, { left: left.length, cancelled: cancelled.cancelled.length });
+    }
+    for (let round = 0; round < 4; round += 1) {
+      const day = addDays(week(3), round);
+      await courseDate(D.id, day, "18:00", "21:00");
+      const startsAt = zurichToInstant(day, "18:00");
+      const endsAt = zurichToInstant(day, "21:00");
+      await enrol(D.id, startsAt, endsAt);
+      const newDay = addDays(week(4), round);
+      const [moved] = await Promise.all([
+        moveCourseSession({ lessonTypeId: vku.id, startsAt, newDay, newTime: "18:00", message: null }),
+        ...Array.from({ length: 6 }, () => enrol(D.id, startsAt, endsAt, online())),
+      ]);
+      const left = await at(startsAt);
+      const arrived = await at(zurichToInstant(newDay, "18:00"));
+      check(
+        `Kurs verschieben, während sechs buchen (${round + 1}): alle ziehen mit`,
+        "ok" in moved && left.length === 0 && arrived.length === moved.moved.length,
+        { left: left.length, arrived: arrived.length, moved },
+      );
+    }
+    for (let round = 0; round < 4; round += 1) {
+      const day = addDays(week(5), round);
+      await courseDate(D.id, day, "18:00", "21:00");
+      const newDay = addDays(week(6), round);
+      const startsAt = zurichToInstant(day, "18:00");
+      const person = newCustomer();
+      const [moved, lesson] = await Promise.all([
+        moveCourseSession({ lessonTypeId: vku.id, startsAt, newDay, newTime: "18:00", message: null }),
+        createBooking({ lessonType: fahrstunde, staffId: D.id, startsAt: zurichToInstant(newDay, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 }),
+      ]);
+      // Die Fahrstunde gewinnt oder der Umzug; steht beides, lag sie zuerst
+      // da und der Umzug hätte sie sehen müssen — ausser das Team trug sie
+      // danach bewusst über den Kurstermin ein.
+      const offered = await vkuAt(newDay);
+      check(
+        `Kurs auf eine Zeit legen, die eben eine Fahrstunde bekommt (${round + 1})`,
+        "error" in moved ? !("error" in lesson) : "error" in lesson || offered.length === 0,
+        { moved, lesson, offered },
+      );
+    }
+    await checkInvariants("Kurse ändern und buchen");
+
+    // 4c — Verschieben eines Termins, der eben abgesagt oder verschoben wurde.
+    {
+      const day = week(7);
+      const person = newCustomer();
+      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "09:00"), customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      const [row] = await pendingFor(person.email);
+      check("neues Kürzel hat sechs Zeichen", "reference" in made && /^DOP-[A-Z2-9]{6}$/.test(made.reference), made);
+      const move = (time: string, expected: Date) =>
+        moveBooking({ bookingId: row.id, lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, time), retentionDays: 30, movedBy: "fahrschule", expectedStartsAt: expected });
+      check("Verschieben klappt mit richtiger Ausgangszeit", "ok" in (await move("11:00", row.startsAt)));
+      check("zweites Verschieben von der alten Zeit aus wird abgewiesen", "error" in (await move("14:00", row.startsAt)));
+      await db.update(bookings).set({ status: "abgesagt", cancelledAt: new Date() }).where(eq(bookings.id, row.id));
+      check("abgesagter Termin lässt sich nicht verschieben", "error" in (await move("15:00", zurichToInstant(day, "11:00"))));
+      const [after] = await db.select().from(bookings).where(eq(bookings.id, row.id));
+      check("abgesagter Termin bleibt abgesagt am alten Ort", after.status === "abgesagt" && zurichTime(after.startsAt) === "11:00");
+    }
+
+    // 4d — Ein vergebenes Kürzel: neuer Versuch statt Fehlermeldung.
+    {
+      const crypto = process.getBuiltinModule("node:crypto") as { randomBytes: (size: number) => Buffer };
+      const original = crypto.randomBytes;
+      let forced = 0;
+      crypto.randomBytes = (size) => {
+        if (size !== 6 || forced >= 2) return original(size);
+        forced += 1;
+        return Buffer.alloc(6);
+      };
+      const first = await enrolLesson("09:00");
+      const second = await enrolLesson("11:00");
+      crypto.randomBytes = original;
+      check(
+        "doppeltes Kürzel wird durch ein neues ersetzt",
+        forced === 2 && "reference" in first && first.reference === "DOP-AAAAAA" && "reference" in second && second.reference !== first.reference,
+        { forced, first, second },
+      );
+      async function enrolLesson(time: string) {
+        const person = newCustomer();
+        return createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(addDays(week(7), 1), time), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      }
+    }
+
+    // 4e — Zwei geben denselben Kurs zur selben Zeit.
+    {
+      const day = week(8);
+      const startsAt = zurichToInstant(day, "18:00");
+      const endsAt = zurichToInstant(day, "21:00");
+      await courseDate(D.id, day, "18:00", "21:00");
+      await courseDate(E.id, day, "18:00", "21:00");
+      for (let i = 0; i < vku.capacity; i += 1) await enrol(D.id, startsAt, endsAt);
+      check("bei Dora voll, bei Emil frei: keine Warteliste", !(await isSessionFull(vku, day, "18:00")));
+      const open = (await findSlots({ lessonType: vku, fromDay: day, days: 1 })).find((slot) => slot.time === "18:00");
+      check("angeboten wird der Platz bei Emil", open?.staffIds.join() === E.id && open.seatsLeft === vku.capacity, open);
+      for (let i = 0; i < vku.capacity; i += 1) await enrol(E.id, startsAt, endsAt);
+      check("bei beiden voll: Warteliste offen, Termin einmal", (await fullCourseSessions(vku, day, 1)).length === 1);
+
+      const next = addDays(day, 1);
+      await courseDate(D.id, next, "18:00", "22:00", { secondDayOffset: 2, secondStartTime: "18:00", secondEndTime: "22:00" });
+      await courseDate(E.id, next, "18:00", "21:00");
+      const mixed = (await findSlots({ lessonType: vku, fromDay: next, days: 1 })).filter((slot) => slot.time === "18:00");
+      check(
+        "verschiedenes Ende und 2. Kurstag: nicht zusammengelegt",
+        mixed.length === 1 && mixed[0].staffIds.join() === E.id && zurichTime(mixed[0].endsAt) === "21:00" && !mixed[0].second && mixed[0].seatsLeft === vku.capacity,
+        mixed,
+      );
+    }
+
+    // 4f — Eigenes Kursdatum entfernen, wenn eine Kollegin denselben Kurs gibt.
+    {
+      const day = week(9);
+      const startsAt = zurichToInstant(day, "18:00");
+      await courseDate(D.id, day, "18:00", "21:00");
+      await courseDate(E.id, day, "18:00", "21:00");
+      const entry = await wait(startsAt);
+      const own = async (staffId: string) =>
+        (await db.select().from(availabilityExceptions).where(and(eq(availabilityExceptions.staffId, staffId), eq(availabilityExceptions.day, day))))[0];
+      const before = g.__simUser;
+      g.__simUser = { id: D.id, name: D.name, role: "bearbeiter", mustChangePassword: false };
+      await run(async () => verfuegbarkeit.deleteExceptionAction(form({ id: (await own(D.id)).id })));
+      const waiting = async () => (await db.select().from(waitlistEntries).where(eq(waitlistEntries.id, entry.id))).length;
+      check("Dora entfernt ihren Kurs: Emils bleibt, die Warteliste auch", !(await own(D.id)) && !!(await own(E.id)) && (await waiting()) === 1 && mailsTo(entry.email) === 0);
+      g.__simUser = { id: E.id, name: E.name, role: "bearbeiter", mustChangePassword: false };
+      await run(async () => verfuegbarkeit.deleteExceptionAction(form({ id: (await own(E.id)).id })));
+      check("auch Emil entfernt: Warteliste aufgelöst, Mail verschickt", !(await own(E.id)) && (await waiting()) === 0 && mailsTo(entry.email) === 1, mailsTo(entry.email));
+      g.__simUser = before;
+    }
+
+    // 4g — Warteliste: kurzfristig frei, und nicht jede Stunde dieselbe Mail.
+    {
+      const soon = new Date(Date.now() + 26 * 3_600_000);
+      const day = zurichDay(soon);
+      await courseDate(D.id, day, "18:00", "21:00");
+      const startsAt = zurichToInstant(day, "18:00");
+      const entry = await wait(startsAt);
+      await notifyWaitlist(vku.id, startsAt);
+      const mail = mails.filter((item) => item.to === entry.email);
+      const body = mail[0]?.data.replace(/=\n/g, "") ?? "";
+      check("Platz in der Vorlaufzeit frei: Mail mit Telefonnummer, ohne Buchungslink", mail.length === 1 && body.includes("+41 77 536 63 59") && !body.includes("/buchen?angebot"), body.slice(0, 600));
+
+      const later = week(10);
+      await courseDate(D.id, later, "18:00", "21:00");
+      const laterStart = zurichToInstant(later, "18:00");
+      const other = await wait(laterStart);
+      await notifyWaitlist(vku.id, laterStart);
+      await notifyWaitlist(vku.id, laterStart);
+      check("zweimal frei ohne neue Buchung dazwischen: eine Mail", mailsTo(other.email) === 1, mailsTo(other.email));
+      const seat = await enrol(D.id, laterStart, zurichToInstant(later, "21:00"));
+      if (!("error" in seat)) {
+        const [booked] = await db.select().from(bookings).where(eq(bookings.reference, seat.reference));
+        await run(() => kalender.cancelByStaffAction(form({ id: booked.id })));
+      }
+      check("echte Absage danach: zweite Mail", mailsTo(other.email) === 2, mailsTo(other.email));
+      await db.update(waitlistEntries).set({ notifiedAt: new Date(Date.now() - 13 * 3_600_000) }).where(eq(waitlistEntries.id, other.id));
+      await db.delete(bookings).where(eq(bookings.startsAt, laterStart));
+      await notifyWaitlist(vku.id, laterStart);
+      check("nach zwölf Stunden wieder eine Mail", mailsTo(other.email) === 3, mailsTo(other.email));
+    }
+
+    // 4h — Kurstermin über eine Fahrstunde eintragen: Hinweis statt nur "eingetragen".
+    {
+      const day = week(11);
+      const person = newCustomer();
+      await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      const add = async (tag: string, extra: Record<string, string> = {}) =>
+        (await run(() => verfuegbarkeit.addOfferingDateAction({}, form({ person: E.id, lessonTypeId: vku.id, tag, von: "18:00", bis: "21:00", ...extra })))).result as Awaited<ReturnType<typeof verfuegbarkeit.addOfferingDateAction>>;
+      const over = await add(day);
+      check("Kurs über einer Fahrstunde: eingetragen, mit Grund", !!over?.ok && over.blocked?.length === 1 && over.blocked[0].includes("18:30"), over);
+      const free = await add(addDays(day, 1));
+      check("Kurs zu freier Zeit: kein Hinweis", !!free?.ok && !free.blocked, free);
+      await db.delete(availabilityExceptions).where(and(eq(availabilityExceptions.staffId, E.id), eq(availabilityExceptions.day, day)));
+      const series = await add(addDays(day, -7), { wiederholung: "woechentlich", tagBis: addDays(day, 14) });
+      check("Serie: nur der blockierte Termin wird genannt", !!series?.ok && series.blocked?.length === 1, series);
+      const impossible = await add("2027-02-30");
+      check("30. Februar: Meldung statt Fehler", !!impossible?.error, impossible);
+      check("30. Februar ist nie buchbar", !withinBookingHorizon("2027-02-30", vku) && !(await isSessionFull(vku, "2027-02-30", "18:00")));
+      const bad = await bookOnline("fahrstunde", "2027-02-30", "09:00");
+      check("Buchung am 30. Februar: Meldung statt Fehler", !bad.outcome.thrown && !bad.outcome.redirect, bad.outcome);
+    }
+
+    // 4i — Team trägt jemanden von der Warteliste ein, telefonisch.
+    {
+      const day = week(12);
+      await courseDate(D.id, day, "18:00", "21:00");
+      const entry = await wait(zurichToInstant(day, "18:00"), { phone: "+41 079 555 00 99" });
+      const res = await run(() => erfassen.createManualBookingAction({}, form({ angebot: "vku", person: D.id, tag: day, zeit: "18:00", name: `${MARK} Anruf`, telefon: "079 555 00 99" })));
+      const left = await db.select().from(waitlistEntries).where(eq(waitlistEntries.id, entry.id));
+      check("von Hand im Kurs eingetragen: nicht mehr auf der Warteliste", !!res.redirect && left.length === 0, res);
+
+      // Kursumzug: Unbestätigte bekommen keine Mail zu einem Termin, den es für sie noch nicht gibt.
+      const pendingPerson = newCustomer();
+      await enrol(D.id, zurichToInstant(day, "18:00"), zurichToInstant(day, "21:00"), { ...online(), customerEmail: pendingPerson.email });
+      const moved = await moveCourseSession({ lessonTypeId: vku.id, startsAt: zurichToInstant(day, "18:00"), newDay: addDays(day, 1), newTime: "18:00", message: null });
+      check("Kursumzug: unbestätigte Anmeldung zieht ohne Mail mit", "ok" in moved && moved.moved.length === 2 && mailsTo(pendingPerson.email) === 0, moved);
+    }
+
+    // 4j — Vergangene Termine.
+    {
+      const person = newCustomer();
+      const past = zurichToInstant(addDays(today, -3), "10:00");
+      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: past, customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      const [row] = await pendingFor(person.email);
+      check("vergangener Termin angelegt", !("error" in made));
+      await run(() => kalender.toggleNoShowAction(form({ id: row.id })));
+      const free = (await findSlots({ lessonType: fahrstunde, fromDay: addDays(today, 3), days: 7, staffId: A.id }))[0];
+      const moved = await run(() => kalender.rescheduleBookingAction({}, form({ id: row.id, tag: free.day, zeit: free.time })));
+      const [after] = await db.select().from(bookings).where(eq(bookings.id, row.id));
+      check("vergangener Termin: Verschieben mit Meldung abgewiesen, Vermerk bleibt", !!(moved.result as { error?: string })?.error?.includes("schon begonnen") && !!after.noShowAt, moved);
+      const cancelled = await run(() => kalender.cancelByStaffAction(form({ id: row.id, ansicht: "ansicht=woche&woche=2027-01-04&evil=//x" })));
+      check(
+        "vergangener Termin abgesagt: ohne Mail, zurück zur selben Woche",
+        mailsTo(person.email) === 0 && cancelled.redirect === `/team/kalender?ansicht=woche&woche=2027-01-04&abgesagt=${row.reference}&mail=vorbei`,
+        cancelled,
+      );
+    }
+
+    // 4k — Ferien: "Ganzer Tag" sperrt auch den Abend.
+    {
+      const day = addDays(today, 10);
+      await rule(E.id, fahrstunde.id, zurichWeekday(day), "08:00", "20:00");
+      const times = async () => (await findSlots({ lessonType: fahrstunde, fromDay: day, days: 1, staffId: E.id })).map((slot) => slot.time);
+      const all = await times();
+      const absent = async (extra: Record<string, string>) => (await run(() => verfuegbarkeit.addExceptionAction({}, form({ person: E.id, tag: day, art: "abwesend", ...extra })))).result as { ok?: string; error?: string };
+      check("Abwesenheit ohne Angabe zur Zeit wird abgewiesen", !!(await absent({})).error);
+      await absent({ von: "08:00", bis: "17:00" });
+      const evening = await times();
+      check("Abwesenheit mit Uhrzeit: der Abend bleibt frei", all.length > evening.length && evening.length > 0 && evening.every((time) => time >= "17:00"), evening);
+      const whole = await absent({ ganztags: "ja", tagBis: addDays(day, 6) });
+      check("ganzer Tag: nichts mehr frei", !!whole.ok && (await times()).length === 0, [whole, await times()]);
+    }
+    await checkInvariants("Kurse ändern");
+  }
+
 
   console.log(`\n${failures === 0 ? "Alle Prüfungen bestanden." : `${failures} Prüfung(en) fehlgeschlagen:\n - ${findings.join("\n - ")}`}`);
   await cleanup();

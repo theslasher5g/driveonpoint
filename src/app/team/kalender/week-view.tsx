@@ -15,8 +15,11 @@ import { env } from "@/lib/env";
 import { reviewAskable } from "@/lib/reviews";
 import { waitlistsBetween } from "@/lib/waitlist";
 import { requestReviewAction, toggleNoShowAction } from "./actions";
+import { telHref } from "@/lib/phone";
 import {
   addDays,
+  formatDayLong,
+  formatTimeSpan,
   minutesSinceMidnight,
   todayInZurich,
   weekdayName,
@@ -46,6 +49,8 @@ type Entry = {
   lessonCapacity: number | null;
   reviewConsent: boolean;
   reviewRequestedAt: Date | null;
+  /** Beginn des ganzen Termins, auch auf der Karte des 2. Kurstags. */
+  beginsAt: Date;
   /** Kurs über zwei Tage: 1. oder 2. Kurstag; sonst null. */
   part: 1 | 2 | null;
 };
@@ -214,7 +219,8 @@ export async function WeekView({
 
   // Ein Kurs über zwei Tage erscheint an beiden Tagen, als 1. und 2. Kurstag.
   const shown = entries.flatMap((entry): Entry[] => {
-    const { secondStartsAt, secondEndsAt, ...rest } = entry;
+    const { secondStartsAt, secondEndsAt, ...booking } = entry;
+    const rest = { ...booking, beginsAt: entry.startsAt };
     if (!secondStartsAt || !secondEndsAt) return [{ ...rest, part: null }];
     return [
       { ...rest, part: 1 },
@@ -329,7 +335,7 @@ export async function WeekView({
                 </span>
               </h2>
 
-              {empty && <p className="text-fine text-slate/70 mt-3">Nichts eingetragen</p>}
+              {empty && <p className="text-fine text-slate mt-3">Nichts eingetragen</p>}
 
               <ul className="mt-3 space-y-2">
                 {items.map((item) => {
@@ -363,7 +369,7 @@ export async function WeekView({
                         className="cal-absent rounded-[var(--radius-control)] px-2.5 py-2"
                       >
                         <p className="tabular-nums text-fine font-bold">
-                          {absence.startTime.slice(0, 5)}–{absence.endTime.slice(0, 5)}
+                          {formatTimeSpan(absence.startTime, absence.endTime)}
                         </p>
                         <p className="text-fine leading-snug mt-0.5">
                           Abwesend{absence.note ? ` · ${absence.note}` : ""}
@@ -382,7 +388,7 @@ export async function WeekView({
 
                   const { entry } = item;
                   const pending = entry.status === "angefragt";
-                  const started = entry.startsAt.getTime() <= now;
+                  const started = entry.beginsAt.getTime() <= now;
                   const isCourse = (entry.lessonCapacity ?? 1) > 1;
                   const mayMarkNoShow =
                     started && !pending && (manages || entry.staffId === userId);
@@ -406,7 +412,7 @@ export async function WeekView({
                         </p>
                         {(manages || mayMarkNoShow || mayAskReview) && (
                           <ActionMenu label={`Termin von ${entry.customerName ?? "Kundschaft"} verwalten`}>
-                            {manages && (
+                            {manages && !started && (
                               <ActionMenuItem href={`/team/kalender/verschieben?id=${entry.id}`}>
                                 Verschieben
                               </ActionMenuItem>
@@ -437,7 +443,15 @@ export async function WeekView({
                                 <ActionMenuItem type="submit">Ganzen Kurs um Bewertung bitten</ActionMenuItem>
                               </form>
                             )}
-                            {manages && <CancelBookingButton bookingId={entry.id} />}
+                            {manages && (
+                              <CancelBookingButton
+                                bookingId={entry.id}
+                                customerName={entry.customerName}
+                                when={`${formatDayLong(zurichDay(entry.beginsAt))}, ${zurichTime(entry.beginsAt)} Uhr`}
+                                hasEmail={!!entry.customerEmail}
+                                started={started}
+                              />
+                            )}
                             {manages && isCourse && !started && (
                               <ActionMenuItem href={`/team/kalender/kurs-absagen?id=${entry.id}`} danger>
                                 Ganzen Kurs absagen
@@ -476,7 +490,7 @@ export async function WeekView({
                       )}
                       {entry.customerPhone && (
                         <a
-                          href={`tel:${entry.customerPhone.replace(/\s+/g, "")}`}
+                          href={telHref(entry.customerPhone)}
                           className="tabular-nums text-fine text-signal-ink font-semibold block mt-1 break-normal pr-1.5"
                         >
                           {entry.customerPhone}
@@ -504,7 +518,7 @@ export async function WeekView({
                           {entry.notifiedAt ? ", über freien Platz informiert" : ""}
                         </span>
                         <a
-                          href={`tel:${entry.phone.replace(/\s+/g, "")}`}
+                          href={telHref(entry.phone)}
                           className="tabular-nums text-signal-ink font-semibold break-normal"
                         >
                           {entry.phone}

@@ -1,7 +1,9 @@
 import "server-only";
-import { and, asc, eq, gt, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import { record } from "./audit";
-import { sendBookingReminder } from "./booking-mail";
+import { bookingTimes } from "./booking";
+import { sendBookingReminder, sendCourseDayReminder } from "./booking-mail";
+import { bookingParts, COURSE_MAX_OFFSET } from "./course-parts";
 import { db } from "./db";
 import { bookings, lessonTypes } from "./db/schema";
 import { notifyWaitlist } from "./waitlist";
@@ -67,10 +69,7 @@ export async function sendDueReminders(): Promise<number> {
       .returning({
         reference: bookings.reference,
         cancelToken: bookings.cancelToken,
-        startsAt: bookings.startsAt,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
         lessonTypeId: bookings.lessonTypeId,
         customerName: bookings.customerName,
         customerEmail: bookings.customerEmail,
@@ -91,16 +90,8 @@ export async function sendDueReminders(): Promise<number> {
         durationMinutes: offering?.durationMinutes ?? null,
         // Ohne Angebot (gelöscht) im Zweifel als Einzellektion behandeln.
         capacity: offering?.capacity ?? 1,
-        // Kurse: mit Ende und 2. Kurstag.
-        ...((offering?.capacity ?? 1) > 1
-          ? {
-              endsAt: entry.endsAt,
-              second:
-                entry.secondStartsAt && entry.secondEndsAt
-                  ? { startsAt: entry.secondStartsAt, endsAt: entry.secondEndsAt }
-                  : null,
-            }
-          : {}),
+        // Kurse: mit Ende und allen Kurstagen.
+        ...((offering?.capacity ?? 1) > 1 ? { parts: bookingParts(entry) } : {}),
       });
       sent += 1;
     } catch (error) {
@@ -116,6 +107,92 @@ export async function sendDueReminders(): Promise<number> {
 
   if (sent > 0) {
     await record("erinnerung.versendet", { label: "System" }, { anzahl: sent });
+  }
+  return sent;
+}
+
+/**
+ * Erinnerungen vor dem 2., 3. und 4. Kurstag, im selben Zeitfenster wie oben.
+ * Zwischen zwei Kursabenden liegt oft eine Woche, und wer einen Block
+ * verpasst, bekommt keine Bescheinigung.
+ *
+ * Verschickt wird nur, wenn der vorherige Kurstag schon vorbei ist: bei
+ * Freitag und Samstag käme die Mail sonst noch vor dem Freitag, kurz nach
+ * der ersten Erinnerung.
+ */
+export async function sendCourseDayReminders(): Promise<number> {
+  const now = new Date();
+  const running = await db
+    .select({ id: bookings.id, ...bookingTimes, remindedDay: bookings.followupRemindedDay, lessonName: lessonTypes.name })
+    .from(bookings)
+    .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
+    .where(
+      and(
+        eq(bookings.status, "bestaetigt"),
+        isNull(bookings.noShowAt),
+        isNull(bookings.anonymisedAt),
+        isNotNull(bookings.customerEmail),
+        isNotNull(bookings.secondStartsAt),
+        lte(bookings.startsAt, now),
+        gte(bookings.startsAt, new Date(now.getTime() - (COURSE_MAX_OFFSET + 1) * 24 * HOUR)),
+      ),
+    )
+    .orderBy(asc(bookings.startsAt));
+
+  let sent = 0;
+  for (const row of running) {
+    const parts = bookingParts(row);
+    const index = parts.findIndex(
+      (part, position) =>
+        position > 0 &&
+        parts[position - 1].endsAt <= now &&
+        part.startsAt.getTime() > now.getTime() + 24 * HOUR &&
+        part.startsAt.getTime() <= now.getTime() + 30 * HOUR,
+    );
+    if (index < 0 || (row.remindedDay ?? 1) >= index + 1) continue;
+
+    // Einzeln beanspruchen, wie oben: zwei Läufe gleichzeitig verschicken
+    // trotzdem nur eine Mail, und wer eben abgesagt hat, bekommt keine.
+    const [entry] = await db
+      .update(bookings)
+      .set({ followupRemindedDay: index + 1 })
+      .where(
+        and(
+          eq(bookings.id, row.id),
+          eq(bookings.status, "bestaetigt"),
+          eq(bookings.startsAt, row.startsAt),
+          isNotNull(bookings.customerEmail),
+          sql`coalesce(${bookings.followupRemindedDay}, 1) < ${index + 1}`,
+        ),
+      )
+      .returning({
+        reference: bookings.reference,
+        customerName: bookings.customerName,
+        customerEmail: bookings.customerEmail,
+      });
+    if (!entry) continue;
+
+    try {
+      await sendCourseDayReminder({
+        to: entry.customerEmail!,
+        name: entry.customerName ?? "",
+        reference: entry.reference,
+        lessonName: row.lessonName ?? "Kurs",
+        parts,
+        index,
+      });
+      sent += 1;
+    } catch (error) {
+      console.error(`Erinnerung an den Kurstag für ${entry.reference} konnte nicht versendet werden:`, error);
+      await db
+        .update(bookings)
+        .set({ followupRemindedDay: row.remindedDay })
+        .where(and(eq(bookings.id, row.id), eq(bookings.followupRemindedDay, index + 1)));
+    }
+  }
+
+  if (sent > 0) {
+    await record("erinnerung.versendet", { label: "System" }, { anzahl: sent, weitereKurstage: true });
   }
   return sent;
 }

@@ -1,3 +1,5 @@
+import { CourseDays } from "@/components/course-days";
+import { bookingParts } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { and, eq, gt } from "drizzle-orm";
@@ -5,7 +7,7 @@ import { SubmitButton } from "@/components/submit-button";
 import { TokenPageError } from "@/components/token-page-error";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
-import { cancellationIsChargeable } from "@/lib/booking";
+import { bookingTimes, cancellationIsChargeable } from "@/lib/booking";
 import { isLinkToken } from "@/lib/form-input";
 import { stillMovable } from "@/lib/self-reschedule";
 import { site } from "@/lib/site";
@@ -68,15 +70,8 @@ export default async function AbsagenPage({
       <TokenPageError code={fehler} />
       <div className="surface bg-paper p-5 md:p-6 max-w-xl">
         <p className="font-bold text-lg">{booking.lessonName ?? "Termin"}</p>
-        <p className="nums text-slate mt-1">
-          {formatDayLong(zurichDay(booking.startsAt))}, {zurichTime(booking.startsAt)} Uhr
-        </p>
         {/* Abgesagt wird der ganze Kurs, nicht nur der erste Tag. */}
-        {booking.secondStartsAt && (
-          <p className="nums text-slate">
-            und {formatDayLong(zurichDay(booking.secondStartsAt))}, {zurichTime(booking.secondStartsAt)} Uhr
-          </p>
-        )}
+        <CourseDays parts={bookingParts(booking)} className="text-slate mt-1" />
         <p className="nums text-fine text-slate mt-3">Referenz {booking.reference}</p>
       </div>
 
@@ -119,8 +114,7 @@ async function upcomingBooking(token: string) {
     .select({
       id: bookings.id,
       reference: bookings.reference,
-      startsAt: bookings.startsAt,
-      secondStartsAt: bookings.secondStartsAt,
+      ...bookingTimes,
       movedBy: bookings.movedBy,
       status: bookings.status,
       lessonName: lessonTypes.name,

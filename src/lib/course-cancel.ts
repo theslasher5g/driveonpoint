@@ -1,6 +1,6 @@
 import "server-only";
 import { and, asc, eq, inArray } from "drizzle-orm";
-import { occupiesTime } from "./booking";
+import { bookingTimes, occupiesTime } from "./booking";
 import { sendCourseCancellation } from "./booking-mail";
 import { sessionSources } from "./course-dates";
 import { db } from "./db";
@@ -42,9 +42,7 @@ export async function courseSession(lessonTypeId: string, startsAt: Date, execut
         customerPhone: bookings.customerPhone,
         staffId: bookings.staffId,
         cancelToken: bookings.cancelToken,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
       })
       .from(bookings)
       .where(

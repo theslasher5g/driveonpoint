@@ -1,9 +1,9 @@
 import "server-only";
 import { and, asc, eq, gt, gte, isNull, lte, or, sql } from "drizzle-orm";
 import { freeSeatsAt, occupiesTime } from "./booking";
-import type { SecondPart } from "./availability-rules";
 import { courseWindows } from "./course-dates";
 import { COURSE_HORIZON_DAYS } from "./course-horizon";
+import type { SlotPart } from "./course-parts";
 import { sendWaitlistNotification } from "./booking-mail";
 import { phoneKey } from "./customer-history";
 import { db } from "./db";
@@ -29,8 +29,8 @@ export type FullSession = {
   time: string;
   startsAt: Date;
   endTime: string;
-  /** 2. Kurstag bei Kursen über zwei Tage. */
-  second: SecondPart | null;
+  /** Alle Kurstage. */
+  parts: SlotPart[];
 };
 
 /** Ausgebuchte Kurstermine im buchbaren Zeitraum, frühester zuerst. */
@@ -83,7 +83,7 @@ export async function fullCourseSessions(
     if (known) known.staffIds.push(date.staffId);
     else {
       sessions.set(key, {
-        session: { day: date.day, time, startsAt, endTime: date.endTime, second: date.second },
+        session: { day: date.day, time, startsAt, endTime: date.endTime, parts: date.parts },
         staffIds: [date.staffId],
       });
     }

@@ -1,6 +1,7 @@
+import { bookingParts, expandByDay, lastStart } from "@/lib/course-parts";
 import Link from "next/link";
 import { and, asc, eq, gte, inArray, lte, or } from "drizzle-orm";
-import { isConfirmed } from "@/lib/booking";
+import { bookingTimes, isConfirmed, mayFallBetween } from "@/lib/booking";
 import { customerHistories, describeHistory } from "@/lib/customer-history";
 import { env } from "@/lib/env";
 import { reviewAskable } from "@/lib/reviews";
@@ -48,10 +49,7 @@ export async function MonthView({
     db
       .select({
         id: bookings.id,
-        startsAt: bookings.startsAt,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
         customerName: bookings.customerName,
         customerEmail: bookings.customerEmail,
         customerPhone: bookings.customerPhone,
@@ -72,17 +70,7 @@ export async function MonthView({
         and(
           inArray(bookings.staffId, visibleIds),
           isConfirmed(),
-          or(
-            and(
-              gte(bookings.startsAt, zurichToInstant(gridStart, "00:00")),
-              lte(bookings.startsAt, zurichToInstant(gridEnd, "23:59")),
-            ),
-            // Kurse, deren 2. Kurstag in diesen Ausschnitt fällt.
-            and(
-              gte(bookings.secondStartsAt, zurichToInstant(gridStart, "00:00")),
-              lte(bookings.secondStartsAt, zurichToInstant(gridEnd, "23:59")),
-            ),
-          ),
+          mayFallBetween(zurichToInstant(gridStart, "00:00"), zurichToInstant(gridEnd, "23:59")),
         ),
       )
       .orderBy(asc(bookings.startsAt)),
@@ -114,21 +102,15 @@ export async function MonthView({
   ]);
 
   const histories = await customerHistories(entries);
-  // Ein Kurs über zwei Tage steht an beiden Tagen, als 1. und 2. Kurstag.
-  const byDayParts = entries.flatMap((entry) =>
-    entry.secondStartsAt && entry.secondEndsAt
-      ? [
-          { ...entry, beginsAt: entry.startsAt, part: 1 as 1 | 2 | null },
-          {
-            ...entry,
-            beginsAt: entry.startsAt,
-            startsAt: entry.secondStartsAt,
-            endsAt: entry.secondEndsAt,
-            part: 2 as 1 | 2 | null,
-          },
-        ]
-      : [{ ...entry, beginsAt: entry.startsAt, part: null as 1 | 2 | null }],
-  );
+  // Ein Kurs über mehrere Tage steht an jedem davon.
+  const byDayParts = expandByDay(entries).map(({ part, partIndex, partCount, ...entry }) => ({
+    ...entry,
+    startsAt: part.startsAt,
+    endsAt: part.endsAt,
+    beginsAt: entry.startsAt,
+    lastStartsAt: lastStart(bookingParts(entry)),
+    part: partCount > 1 ? partIndex + 1 : null,
+  }));
 
   return (
     <div className="rounded-[var(--radius-surface)] border border-deep/12 bg-deep/12 overflow-hidden" style={{ display: "grid", gap: "1px" }}>
@@ -174,7 +156,7 @@ export async function MonthView({
                 !!env.googleReviewUrl &&
                 manages &&
                 (entry.lessonCapacity ?? 1) > 1 &&
-                entry.startsAt.getTime() <= now,
+                entry.lastStartsAt.getTime() <= now,
             },
             // Begonnene Termine: Leitung für alle, Fahrlehrperson für die eigenen.
             noShow:

@@ -12,15 +12,21 @@ import { availabilityExceptions, availabilityRules, lessonTypes, staffLessonType
 import { findSlots } from "@/lib/booking";
 import { removeCourseDate } from "@/lib/course-cancel";
 import { keepBookedSessions } from "@/lib/course-dates";
-import { sessionBlocker, sessionParts } from "@/lib/course-move";
+import { sessionBlocker } from "@/lib/course-move";
+import {
+  COURSE_MAX_DAYS,
+  courseFormatError,
+  furtherDaysOf,
+  partsOf,
+  seriesOverlap,
+  sessionColumns,
+  type CourseDay,
+} from "@/lib/course-parts";
 import { bookingsDuringAbsence, type AbsenceConflict } from "@/lib/absence-conflicts";
 import {
   nextOccurrences,
   ruleAppliesOn,
-  SECOND_DAY_MAX_OFFSET,
-  secondPartOf,
   type RuleFrequency,
-  type SecondPartSource,
 } from "@/lib/availability-rules";
 import { COURSE_HORIZON_DAYS } from "@/lib/course-horizon";
 import { lockStaff } from "@/lib/staff-lock";
@@ -126,6 +132,28 @@ async function assertOffering(staffId: string, lessonTypeId: string): Promise<bo
   return row !== undefined;
 }
 
+/** Weitere Kurstage aus dem Formular (verstecktes Feld, als JSON). */
+const furtherDaysInput = z
+  .array(
+    z.object({
+      tag: calendarDay("Bitte jeden Kurstag mit Datum angeben."),
+      von: z.string().refine(isClockTime, "Bitte jeden Kurstag mit Uhrzeit angeben."),
+      bis: z.string().refine(isClockTime, "Bitte jeden Kurstag mit Uhrzeit angeben."),
+    }),
+  )
+  .max(COURSE_MAX_DAYS - 1, `Höchstens ${COURSE_MAX_DAYS} Kurstage.`);
+
+function parseFurtherDays(raw: FormDataEntryValue | null) {
+  if (typeof raw !== "string" || raw === "") return furtherDaysInput.safeParse([]);
+  let value: unknown = null;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    // Kein JSON: unten als ungültige Angabe gemeldet.
+  }
+  return furtherDaysInput.safeParse(value);
+}
+
 export type AvailabilityState = {
   error?: string;
   ok?: string;
@@ -157,19 +185,10 @@ export async function addOfferingDateAction(
       tagBis: calendarDay("Ungültiges Enddatum.").optional(),
       von: z.string(),
       bis: z.string(),
-      // Kurse über zwei Tage: 2. Kurstag mit eigener Zeit.
-      kurstage: z.enum(["1", "2"]),
-      tag2: calendarDay("Bitte den 2. Kurstag wählen.").optional(),
-      von2: z.string().optional(),
-      bis2: z.string().optional(),
     })
     .safeParse({
       lessonTypeId: formData.get("lessonTypeId"),
       tag: formData.get("tag"),
-      kurstage: formData.get("kurstage") || "1",
-      tag2: formData.get("tag2") || undefined,
-      von2: formData.get("von2") || undefined,
-      bis2: formData.get("bis2") || undefined,
       wiederholung: formData.get("wiederholung") || "einmalig",
       tagBis: formData.get("tagBis") || undefined,
       von: formData.get("von"),
@@ -203,16 +222,22 @@ export async function addOfferingDateAction(
     if (fitError) return { error: fitError };
   }
 
-  let second: { secondDayOffset: number; secondStartTime: string; secondEndTime: string } | null = null;
-  if (isCourse && input.kurstage === "2") {
-    if (!input.tag2 || !input.von2 || !input.bis2) return { error: "Bitte den 2. Kurstag mit Zeit angeben." };
-    const offset = daysBetween(input.tag, input.tag2);
-    if (offset < 1 || offset > SECOND_DAY_MAX_OFFSET) {
-      return { error: `Der 2. Kurstag muss 1 bis ${SECOND_DAY_MAX_OFFSET} Tage nach dem ersten liegen.` };
+  // Kurse über mehrere Tage: jeder mit eigenem Datum und eigener Zeit.
+  let further: CourseDay[] = [];
+  if (isCourse) {
+    const days = parseFurtherDays(formData.get("weitereTage"));
+    if (!days.success) return { error: days.error.issues[0].message };
+    const parts = [
+      ...partsOf(input.tag, input.von, input.bis, []),
+      ...days.data.flatMap((next) => partsOf(next.tag, next.von, next.bis, [])),
+    ];
+    const formatError = courseFormatError(offering.slug, parts);
+    if (formatError) return { error: formatError };
+    further = furtherDaysOf(parts);
+    if (input.wiederholung !== "einmalig") {
+      const overlap = seriesOverlap(input.wiederholung, input.tag, input.von, input.bis, further);
+      if (overlap) return { error: overlap };
     }
-    const range2 = timeRange.safeParse({ von: input.von2, bis: input.bis2 });
-    if (!range2.success) return { error: `2. Kurstag: ${range2.error.issues[0].message}` };
-    second = { secondDayOffset: offset, secondStartTime: input.von2, secondEndTime: input.bis2 };
   }
 
   if (input.tagBis && input.tagBis < input.tag) {
@@ -229,7 +254,7 @@ export async function addOfferingDateAction(
         day: input.tag,
         startTime: input.von,
         endTime: input.bis,
-        ...second,
+        ...sessionColumns(further),
         available: true,
       });
     });
@@ -242,7 +267,7 @@ export async function addOfferingDateAction(
       weekday: zurichWeekday(input.tag),
       startTime: input.von,
       endTime: input.bis,
-      ...second,
+      ...sessionColumns(further),
       validFrom: input.tag,
       validUntil: input.tagBis ?? null,
     };
@@ -294,7 +319,7 @@ export async function addOfferingDateAction(
         until: input.tagBis ?? null,
         from: input.von,
         to: input.bis,
-        second,
+        further,
       })
     : [];
   return { ok: message, ...(blocked.length > 0 ? { blocked } : {}) };
@@ -316,7 +341,7 @@ async function blockedSessions(input: {
   until: string | null;
   from: string;
   to: string;
-  second: SecondPartSource | null;
+  further: CourseDay[];
 }): Promise<string[]> {
   const today = todayInZurich();
   const horizonEnd = addDays(today, COURSE_HORIZON_DAYS - 1);
@@ -353,11 +378,19 @@ async function blockedSessions(input: {
       more += 1;
       continue;
     }
+    const parts = partsOf(day, input.from, input.to, input.further);
+    // Eine alte Kursform, die ins neue Recht hineinläuft, geht vor: sie
+    // bliebe auch ohne Hindernis unbuchbar.
+    const formatError = courseFormatError(input.lessonType.slug, parts);
+    if (formatError) {
+      reasons.push(`${formatDayLong(day)}: ${formatError}`);
+      continue;
+    }
     const blocker = await sessionBlocker({
       lessonTypeId: input.lessonType.id,
       bufferMinutes: input.lessonType.bufferMinutes,
       staffId: input.staffId,
-      parts: sessionParts(day, input.from, input.to, input.second ? secondPartOf(input.second, day) : null),
+      parts,
       ownSession: { day, time: input.from },
       ownBookingIds: [],
     });

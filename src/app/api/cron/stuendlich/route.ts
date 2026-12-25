@@ -1,7 +1,7 @@
 import { markError, markOk } from "@/lib/checks";
 import { isAuthorizedCron } from "@/lib/cron-auth";
 import { alertOfferingGaps } from "@/lib/offering-gaps";
-import { deleteExpiredRequests, sendDueReminders } from "@/lib/reminders";
+import { deleteExpiredRequests, sendCourseDayReminders, sendDueReminders } from "@/lib/reminders";
 import { pruneWaitlist } from "@/lib/waitlist";
 
 export const dynamic = "force-dynamic";
@@ -21,8 +21,9 @@ export async function POST(request: Request) {
     return new Response("Nicht berechtigt", { status: 401 });
   }
 
-  const [reminders, expired, waitlist] = await Promise.allSettled([
+  const [reminders, courseDays, expired, waitlist] = await Promise.allSettled([
     sendDueReminders(),
+    sendCourseDayReminders(),
     deleteExpiredRequests(),
     pruneWaitlist(),
   ]);
@@ -30,7 +31,7 @@ export async function POST(request: Request) {
   // schon wieder als buchbar zählen sollen.
   const [gaps] = await Promise.allSettled([alertOfferingGaps()]);
 
-  const failed = [reminders, expired, waitlist, gaps].filter((outcome) => outcome.status === "rejected");
+  const failed = [reminders, courseDays, expired, waitlist, gaps].filter((outcome) => outcome.status === "rejected");
   for (const outcome of failed) console.error("Stündlicher Lauf:", outcome.reason);
 
   const ok = failed.length === 0;
@@ -43,6 +44,7 @@ export async function POST(request: Request) {
     {
       status: ok ? "ok" : "fehlgeschlagen",
       erinnerungen: reminders.status === "fulfilled" ? reminders.value : null,
+      erinnerungenKurstage: courseDays.status === "fulfilled" ? courseDays.value : null,
       verfalleneAnfragen: expired.status === "fulfilled" ? expired.value : null,
       vergangeneWartelisten: waitlist.status === "fulfilled" ? waitlist.value : null,
       nichtBuchbar: gaps.status === "fulfilled" ? gaps.value : null,

@@ -240,8 +240,7 @@ async function bookSingle(
       lessonType,
       staffId,
       startsAt: slot.startsAt,
-      endsAt: slot.endsAt,
-      second: slot.second,
+      parts: slot.parts,
       customerName: input.name,
       customerEmail: input.email,
       customerPhone: input.telefon,
@@ -277,8 +276,8 @@ async function bookSingle(
       {
         day: input.tag,
         time: input.zeit,
-        // Kurse: mit Ende und 2. Kurstag in der Mail.
-        ...(lessonType.capacity > 1 ? { endsAt: slot.endsAt, second: slot.second } : {}),
+        // Kurse: mit Ende und allen Kurstagen in der Mail.
+        ...(lessonType.capacity > 1 ? { parts: slot.parts } : {}),
       },
     ],
   });
@@ -484,8 +483,7 @@ async function bookSeveral(
       lessonType,
       staffId,
       startsAt: slot.startsAt,
-      endsAt: slot.endsAt,
-      second: slot.second,
+      parts: slot.parts,
       customerName: input.name,
       customerEmail: input.email,
       customerPhone: input.telefon,

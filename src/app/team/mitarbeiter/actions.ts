@@ -1,7 +1,8 @@
 "use server";
 
+import { bookingParts, lastEnd, sameParts, type SlotPart } from "@/lib/course-parts";
 import { randomBytes } from "node:crypto";
-import { and, count, eq, gt, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -10,7 +11,7 @@ import { notifyAccountChange } from "@/lib/auth/account-mail";
 import { assertPermission } from "@/lib/auth/guard";
 import { clearSecondFactorLimits } from "@/lib/auth/second-factor";
 import { destroyAllSessions, hashPassword, newCalendarToken } from "@/lib/auth/session";
-import { findSlots, occupiesTime } from "@/lib/booking";
+import { bookingTimes, findSlots, occupiesTime } from "@/lib/booking";
 import { sendRebookRequest } from "@/lib/booking-mail";
 import { keepBookedSessions } from "@/lib/course-dates";
 import { db } from "@/lib/db";
@@ -24,7 +25,7 @@ import {
   staffRole,
 } from "@/lib/db/schema";
 import { clearBucket } from "@/lib/rate-limit";
-import { lockStaff, type Tx } from "@/lib/staff-lock";
+import { lockStaff, type Executor, type Tx } from "@/lib/staff-lock";
 import { zurichDay, zurichTime, zurichToInstant } from "@/lib/time";
 
 export type StaffState = {
@@ -319,10 +320,7 @@ export async function setLessonTypesAction(formData: FormData): Promise<void> {
     // Ein künftiger Kurstermin mit Anmeldungen bleibt stehen: sonst hätten
     // die Angemeldeten keinen Kurstermin mehr und erführen nichts. Er lässt
     // sich im Kalender über "Kurs absagen" absagen, mit Mail an alle.
-    const booked = await tx
-      .select({ lessonTypeId: bookings.lessonTypeId, startsAt: bookings.startsAt })
-      .from(bookings)
-      .where(and(eq(bookings.staffId, id), occupiesTime(), stillAhead(new Date())));
+    const booked = await stillAhead(tx, id);
     const bookedKeys = new Set(booked.map((row) => `${row.lessonTypeId}|${row.startsAt.toISOString()}`));
     const removable = stale
       .filter(
@@ -381,17 +379,27 @@ export async function resetMfaAction(formData: FormData): Promise<void> {
   revalidatePath("/team/mitarbeiter");
 }
 
-/** Beginnt noch — oder ist ein Kurs, dessen 2. Kurstag noch kommt. */
-function stillAhead(now: Date) {
-  return or(gt(bookings.startsAt, now), gt(bookings.secondStartsAt, now));
+/** Beginnt noch — oder ist ein Kurs, der noch nicht zu Ende ist. */
+async function stillAhead(executor: Executor, staffId: string) {
+  const now = new Date();
+  const rows = await executor
+    .select({ lessonTypeId: bookings.lessonTypeId, ...bookingTimes })
+    .from(bookings)
+    .where(
+      and(
+        eq(bookings.staffId, staffId),
+        occupiesTime(now),
+        or(gt(bookings.startsAt, now), isNotNull(bookings.secondStartsAt)),
+      ),
+    );
+  return rows.filter((row) => row.startsAt > now || lastEnd(bookingParts(row)) > now);
 }
 
 type Session = {
   lessonType: typeof lessonTypes.$inferSelect | undefined;
   startsAt: Date;
   endsAt: Date;
-  secondStartsAt: Date | null;
-  secondEndsAt: Date | null;
+  parts: SlotPart[];
   bookingIds: string[];
 };
 
@@ -406,10 +414,7 @@ async function openSessions(staffId: string): Promise<Session[]> {
     db
       .select({
         id: bookings.id,
-        startsAt: bookings.startsAt,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
         lessonTypeId: bookings.lessonTypeId,
       })
       .from(bookings)
@@ -423,7 +428,9 @@ async function openSessions(staffId: string): Promise<Session[]> {
     const key = `${lessonTypeId}@${times.startsAt.toISOString()}`;
     const session = sessions.get(key) ?? {
       lessonType: lessonTypeId ? offerById.get(lessonTypeId) : undefined,
-      ...times,
+      startsAt: times.startsAt,
+      endsAt: times.endsAt,
+      parts: bookingParts(times),
       bookingIds: [],
     };
     session.bookingIds.push(id);
@@ -455,14 +462,9 @@ async function canTakeOver(tx: Tx, session: Session, staffId: string): Promise<b
     executor: tx,
   });
   if (!slot || slot.seatsLeft < session.bookingIds.length) return false;
-  // Bei einem Kurs gibt der Eintrag der Lehrperson Ende und 2. Kurstag vor.
+  // Bei einem Kurs gibt der Eintrag der Lehrperson Ende und Kurstage vor.
   // Weicht er ab, stünden die Angemeldeten am falschen Tag im Kursraum.
-  return (
-    !isCourse ||
-    (slot.endsAt.getTime() === endsAt.getTime() &&
-      slot.second?.startsAt.getTime() === session.secondStartsAt?.getTime() &&
-      slot.second?.endsAt.getTime() === session.secondEndsAt?.getTime())
-  );
+  return !isCourse || sameParts(slot.parts, session.parts);
 }
 
 /**
@@ -551,13 +553,7 @@ async function cancelSession(session: Session, staffId: string): Promise<number>
 async function deleteIfNothingOpen(staffId: string): Promise<boolean> {
   return db.transaction(async (tx) => {
     await lockStaff(tx, [staffId]);
-    const now = new Date();
-    const [open] = await tx
-      .select({ id: bookings.id })
-      .from(bookings)
-      .where(and(eq(bookings.staffId, staffId), occupiesTime(now), stillAhead(now)))
-      .limit(1);
-    if (open) return false;
+    if ((await stillAhead(tx, staffId)).length > 0) return false;
     await tx.delete(staff).where(eq(staff.id, staffId));
     return true;
   });
@@ -575,9 +571,9 @@ async function deleteIfNothingOpen(staffId: string): Promise<boolean> {
  * gleichzeitig. Findet sich niemand, wird der Termin abgesagt und die
  * Kundschaft per Mail um einen neuen Termin gebeten.
  *
- * Mitten in einem Kurs über zwei Tage wird nicht gelöscht: die Angemeldeten
- * haben den 1. Kurstag schon besucht, ein halber Kurs lässt sich weder
- * übergeben noch einfach absagen. Bis zum 2. Kurstag hilft "Zugang abschalten".
+ * Mitten in einem Kurs über mehrere Tage wird nicht gelöscht: die
+ * Angemeldeten haben den 1. Kurstag schon besucht, ein halber Kurs lässt sich
+ * weder übergeben noch einfach absagen. Bis zum letzten Kurstag hilft "Zugang abschalten".
  */
 export async function deleteStaffAction(formData: FormData): Promise<void> {
   const admin = await assertPermission("mitarbeiter.verwalten");
@@ -637,17 +633,5 @@ export async function deleteStaffAction(formData: FormData): Promise<void> {
 
 async function hasHalfFinishedCourse(staffId: string): Promise<boolean> {
   const now = new Date();
-  const [row] = await db
-    .select({ id: bookings.id })
-    .from(bookings)
-    .where(
-      and(
-        eq(bookings.staffId, staffId),
-        occupiesTime(now),
-        lte(bookings.startsAt, now),
-        gt(bookings.secondEndsAt, now),
-      ),
-    )
-    .limit(1);
-  return !!row;
+  return (await stillAhead(db, staffId)).some((row) => row.startsAt <= now && lastEnd(bookingParts(row)) > now);
 }

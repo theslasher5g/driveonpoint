@@ -120,6 +120,13 @@
       "when": 1798217051963,
       "tag": "0016_bewertung_einmalig",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798218606996,
+      "tag": "0017_mehrere_kurstage",
+      "breakpoints": true
     }
   ]
 }

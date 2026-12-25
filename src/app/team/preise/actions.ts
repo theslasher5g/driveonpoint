@@ -6,6 +6,7 @@ import { after } from "next/server";
 import { z } from "zod";
 import { record } from "@/lib/audit";
 import { assertPermission } from "@/lib/auth/guard";
+import { maxCapacityFor } from "@/lib/course-parts";
 import { db } from "@/lib/db";
 import { lessonTypes, waitlistEntries, type LessonType } from "@/lib/db/schema";
 import { formatPrice } from "@/lib/time";
@@ -93,14 +94,14 @@ export async function updateLessonTypeAction(
     aktiv: formData.get("aktiv"),
   });
 
-  if (!parsed.success) {
-    return {
-      error: parsed.error.issues[0].message,
-      values: Object.fromEntries(
-        FIELDS.map((field) => [field, String(formData.get(field) ?? "")]),
-      ) as PriceState["values"],
-    };
-  }
+  // React leert das Formular nach jeder Rückmeldung; das Eingetippte kommt mit zurück.
+  const reject = (error: string): PriceState => ({
+    error,
+    values: Object.fromEntries(
+      FIELDS.map((field) => [field, String(formData.get(field) ?? "")]),
+    ) as PriceState["values"],
+  });
+  if (!parsed.success) return reject(parsed.error.issues[0].message);
 
   const input = parsed.data;
   const priceRappen = Math.round(input.preis * 100);
@@ -112,6 +113,9 @@ export async function updateLessonTypeAction(
       .where(eq(lessonTypes.id, input.id))
       .for("update");
     if (!before) return null;
+    // Mehr Plätze, als die Verordnung zulässt, darf niemand verkaufen.
+    const max = maxCapacityFor(before.slug);
+    if (max !== null && input.plaetze > max) return { tooMany: max };
     const [now] = await tx
       .update(lessonTypes)
       .set({
@@ -130,6 +134,9 @@ export async function updateLessonTypeAction(
     return { before, now };
   });
   if (!saved) return { error: "Dieses Angebot gibt es nicht mehr. Bitte lade die Seite neu." };
+  if ("tooMany" in saved) {
+    return reject(`Höchstens ${saved.tooMany} Plätze: mehr lässt die Verordnung für diesen Kurs nicht zu.`);
+  }
 
   const changed = changes(saved.before, saved.now);
   if (Object.keys(changed).length > 0) {

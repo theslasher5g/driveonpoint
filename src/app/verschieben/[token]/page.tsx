@@ -1,7 +1,8 @@
+import { bookingParts } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
-import { SecondDayLine } from "@/components/second-day";
+import { CourseDays, FurtherDays } from "@/components/course-days";
 import { SelfRescheduleForm } from "@/components/self-reschedule-form";
 import type { Slot } from "@/lib/booking";
 import { db } from "@/lib/db";
@@ -47,14 +48,7 @@ export default async function VerschiebenPage({
   const current = (
     <div className="surface bg-paper p-5 md:p-6 max-w-xl">
       <p className="font-bold text-lg">{booking.lessonType.name}</p>
-      <p className="nums text-slate mt-1">
-        {formatDayLong(zurichDay(booking.startsAt))}, {zurichTime(booking.startsAt)} Uhr
-      </p>
-      {booking.secondStartsAt && booking.secondEndsAt && (
-        <p className="nums text-slate">
-          und {formatDayLong(zurichDay(booking.secondStartsAt))}, {zurichTime(booking.secondStartsAt)} Uhr
-        </p>
-      )}
+      <CourseDays parts={bookingParts(booking)} className="text-slate mt-1" />
       <p className="nums text-fine text-slate mt-3">Referenz {booking.reference}</p>
     </div>
   );
@@ -109,13 +103,12 @@ export default async function VerschiebenPage({
     return (
       <Shell title="Neue Zeit bestätigen">
         {current}
-        <p className="text-slate mt-6 max-w-[54ch]">
-          Neu:{" "}
-          <strong className="text-deep">
-            {formatDayLong(chosen.day)}, {chosen.time} Uhr
-            {chosen.second && ` und ${formatDayLong(chosen.second.day)}, ${chosen.second.time}–${chosen.second.endTime} Uhr`}
-          </strong>
-          . Die bisherige Zeit wird dabei frei. Verschieben kostet nichts.
+        <p className="text-slate mt-6">Neu:</p>
+        <CourseDays parts={chosen.parts} className="font-bold" />
+        <p className="text-slate mt-3 max-w-[54ch]">
+          Die bisherige Zeit wird dabei frei. Verschieben kostet nichts.
+          {chosen.parts.length !== bookingParts(booking).length &&
+            " Lösche danach die alten Kurstage aus deinem Kalender, falls du sie dort eingetragen hast."}
         </p>
         <div className="mt-6">
           <SelfRescheduleForm token={token} day={chosen.day} time={chosen.time} />
@@ -194,7 +187,7 @@ function SlotList({ slots, token, isCourse }: { slots: Slot[]; token: string; is
                   className="nums block rounded-[var(--radius-control)] bg-concrete px-4 py-2.5 font-bold hover:bg-signal hover:text-deep transition-colors"
                 >
                   {slot.time}
-                  <SecondDayLine second={slot.second} />
+                  <FurtherDays parts={slot.parts} />
                   {isCourse && (
                     <span className="block text-fine font-normal opacity-75">
                       {slot.seatsLeft} {slot.seatsLeft === 1 ? "Platz" : "Plätze"}

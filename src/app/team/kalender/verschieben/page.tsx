@@ -1,9 +1,10 @@
+import { bookingParts } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
-import { SecondDayLine } from "@/components/second-day";
+import { CourseDays, FurtherDays } from "@/components/course-days";
 import { eq } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
-import { findSlots } from "@/lib/booking";
+import { bookingTimes, findSlots } from "@/lib/booking";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes, staff } from "@/lib/db/schema";
 import { formatDayLong, todayInZurich, zurichDay, zurichTime } from "@/lib/time";
@@ -35,10 +36,7 @@ export default async function VerschiebenPage({ searchParams }: { searchParams: 
       staffId: bookings.staffId,
       lessonTypeId: bookings.lessonTypeId,
       status: bookings.status,
-      startsAt: bookings.startsAt,
-      endsAt: bookings.endsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
+      ...bookingTimes,
       customerName: bookings.customerName,
       reference: bookings.reference,
       staffName: staff.name,
@@ -110,14 +108,8 @@ export default async function VerschiebenPage({ searchParams }: { searchParams: 
           <p className="font-bold text-lg">
             {entry.customerName ?? "Angaben gelöscht"} — {lessonType.name}
           </p>
-          <p className="nums text-slate">
-            Bisher: {formatDayLong(zurichDay(entry.startsAt))}, {zurichTime(entry.startsAt)}–
-            {zurichTime(entry.endsAt)} Uhr
-            {entry.secondStartsAt && entry.secondEndsAt
-              ? ` und ${formatDayLong(zurichDay(entry.secondStartsAt))}, ${zurichTime(entry.secondStartsAt)}–${zurichTime(entry.secondEndsAt)} Uhr`
-              : ""}
-            {entry.staffName ? ` · ${entry.staffName}` : ""}
-          </p>
+          <p className="text-slate">Bisher{entry.staffName ? ` bei ${entry.staffName}` : ""}:</p>
+          <CourseDays parts={bookingParts(entry)} />
           <p className="text-fine text-slate mt-1">Referenz {entry.reference}</p>
         </div>
 
@@ -134,14 +126,9 @@ export default async function VerschiebenPage({ searchParams }: { searchParams: 
           </div>
         ) : (
           <div className="mt-10">
-            <p className="text-slate max-w-[52ch] mb-5">
-              Neu:{" "}
-              <strong className="text-deep">
-                {formatDayLong(chosenSlot.day)}, {chosenSlot.time} Uhr
-                {chosenSlot.second &&
-                  ` und ${formatDayLong(chosenSlot.second.day)}, ${chosenSlot.second.time}–${chosenSlot.second.endTime} Uhr`}
-              </strong>
-              .
+            <p className="text-slate">Neu:</p>
+            <CourseDays parts={chosenSlot.parts} className="font-bold" />
+            <p className="text-slate max-w-[52ch] mt-3 mb-5">
               Die Kundschaft wird per Mail informiert, falls eine Adresse hinterlegt ist.
             </p>
             <RescheduleConfirmForm id={id} day={chosenSlot.day} time={chosenSlot.time} />
@@ -179,7 +166,7 @@ function SlotPicker({ slots, id }: { slots: Awaited<ReturnType<typeof findSlots>
                   className="nums block bg-paper border border-deep/20 px-3.5 py-2 font-bold hover:bg-signal hover:text-deep hover:border-signal transition-colors"
                 >
                   {slot.time}
-                  <SecondDayLine second={slot.second} />
+                  <FurtherDays parts={slot.parts} />
                 </Link>
               </li>
             ))}

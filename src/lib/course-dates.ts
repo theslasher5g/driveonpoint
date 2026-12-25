@@ -1,6 +1,7 @@
 import "server-only";
 import { and, eq, gt, gte, inArray, isNull, lte, ne, or } from "drizzle-orm";
-import { ruleAppliesOn, secondPartOf, type SecondPart, type SecondPartSource } from "./availability-rules";
+import { ruleAppliesOn } from "./availability-rules";
+import { courseFormatError, sessionColumns, sessionDays, sessionParts, type SlotPart } from "./course-parts";
 import { db } from "./db";
 import {
   availabilityExceptions,
@@ -33,8 +34,8 @@ export type CourseWindow = {
   startTime: string;
   endTime: string;
   bufferMinutes: number;
-  /** 2. Kurstag, falls der Kurs über zwei Tage geht. */
-  second: SecondPart | null;
+  /** Alle Kurstage, der erste inbegriffen. */
+  parts: SlotPart[];
 };
 
 type Query = {
@@ -45,7 +46,8 @@ type Query = {
   /** … oder alle Kurse ausser diesem. */
   excludeLessonTypeId?: string;
   staffIds?: string[];
-  /** Nur aktive Personen, denen der Kurs zugeteilt ist — wie beim Buchen. */
+  /** Nur, was sich buchen lässt: aktive Personen, denen der Kurs zugeteilt
+   * ist, und keine Kursform, die nicht (mehr) zugelassen ist. */
   bookableOnly?: boolean;
 };
 
@@ -53,7 +55,7 @@ export async function courseWindows(query: Query, executor: Executor = db): Prom
   if (query.staffIds && query.staffIds.length === 0) return [];
 
   const courses = await executor
-    .select({ id: lessonTypes.id, bufferMinutes: lessonTypes.bufferMinutes })
+    .select({ id: lessonTypes.id, slug: lessonTypes.slug, bufferMinutes: lessonTypes.bufferMinutes })
     .from(lessonTypes)
     .where(
       and(
@@ -65,7 +67,7 @@ export async function courseWindows(query: Query, executor: Executor = db): Prom
     );
   if (courses.length === 0) return [];
   const courseIds = courses.map((course) => course.id);
-  const buffer = new Map(courses.map((course) => [course.id, course.bufferMinutes]));
+  const courseById = new Map(courses.map((course) => [course.id, course]));
 
   const staffFilter = query.staffIds ?? null;
   const [dates, rules, eligible] = await Promise.all([
@@ -79,6 +81,7 @@ export async function courseWindows(query: Query, executor: Executor = db): Prom
         secondDayOffset: availabilityExceptions.secondDayOffset,
         secondStartTime: availabilityExceptions.secondStartTime,
         secondEndTime: availabilityExceptions.secondEndTime,
+        furtherDays: availabilityExceptions.furtherDays,
         available: availabilityExceptions.available,
         cancelledSession: availabilityExceptions.cancelledSession,
       })
@@ -125,27 +128,28 @@ export async function courseWindows(query: Query, executor: Executor = db): Prom
     staffId: string,
     lessonTypeId: string,
     day: string,
-    startTime: string,
-    endTime: string,
-    source: SecondPartSource,
+    source: Parameters<typeof sessionParts>[0],
   ) => {
-    const start = startTime.slice(0, 5);
+    const start = source.startTime.slice(0, 5);
     const id = key(staffId, lessonTypeId, day, start);
     if (windows.has(id)) return;
     if (allowed && !allowed.has(`${staffId}|${lessonTypeId}`)) return;
+    const course = courseById.get(lessonTypeId)!;
+    const parts = sessionParts(source, day);
+    if (query.bookableOnly && courseFormatError(course.slug, parts)) return;
     windows.set(id, {
       staffId,
       lessonTypeId,
       day,
       startTime: start,
-      endTime: endTime.slice(0, 5),
-      bufferMinutes: buffer.get(lessonTypeId) ?? 0,
-      second: secondPartOf(source, day),
+      endTime: parts[0].endTime,
+      bufferMinutes: course.bufferMinutes,
+      parts,
     });
   };
 
   for (const row of dates) {
-    if (row.available) add(row.staffId, row.lessonTypeId!, row.day, row.startTime, row.endTime, row);
+    if (row.available) add(row.staffId, row.lessonTypeId!, row.day, row);
   }
   if (rules.length > 0) {
     for (let day = query.fromDay; day <= query.untilDay; day = addDays(day, 1)) {
@@ -155,7 +159,7 @@ export async function courseWindows(query: Query, executor: Executor = db): Prom
           ruleAppliesOn(rule, day, weekday) &&
           !cancelled.has(key(rule.staffId, rule.lessonTypeId, day, rule.startTime.slice(0, 5)))
         ) {
-          add(rule.staffId, rule.lessonTypeId, day, rule.startTime, rule.endTime, rule);
+          add(rule.staffId, rule.lessonTypeId, day, rule);
         }
       }
     }
@@ -253,9 +257,7 @@ export async function keepBookedSessions(
       day,
       startTime: time,
       endTime: rule.endTime,
-      secondDayOffset: rule.secondDayOffset,
-      secondStartTime: rule.secondStartTime,
-      secondEndTime: rule.secondEndTime,
+      ...sessionColumns(sessionDays(rule)),
       available: true,
     })),
   );

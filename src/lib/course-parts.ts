@@ -99,7 +99,14 @@ export function sessionParts(row: SessionRow & { startTime: string; endTime: str
 
 /** Alle Tage einer Buchung, auch für einzelne Fahrstunden (dann genau einer). */
 export function bookingParts(row: BookingRow): SlotPart[] {
-  return partsOf(zurichDay(row.startsAt), zurichTime(row.startsAt), zurichTime(row.endsAt), bookingDays(row));
+  const first = singlePart(row.startsAt, row.endsAt);
+  const further = bookingDays(row);
+  return further.length === 0 ? [first] : [first, ...partsOf(first.day, first.time, first.endTime, further).slice(1)];
+}
+
+/** Ein Termin an nur einem Tag, aus Beginn und Ende. */
+export function singlePart(startsAt: Date, endsAt: Date): SlotPart {
+  return { day: zurichDay(startsAt), time: zurichTime(startsAt), endTime: zurichTime(endsAt), startsAt, endsAt };
 }
 
 /** Abstände der weiteren Kurstage, aus fertigen Kurstagen. */
@@ -140,6 +147,11 @@ export function bookingColumns(parts: SlotPart[]) {
 /** Ende des letzten Kurstags. */
 export function lastEnd(parts: SlotPart[]): Date {
   return parts[parts.length - 1].endsAt;
+}
+
+/** Beginn des letzten Kurstags. */
+export function lastStart(parts: SlotPart[]): Date {
+  return parts[parts.length - 1].startsAt;
 }
 
 export function sameParts(a: SlotPart[], b: SlotPart[]): boolean {

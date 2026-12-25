@@ -50,8 +50,7 @@ export async function selfRescheduleAction(
     lessonType: booking.lessonType,
     staffId,
     startsAt: slot.startsAt,
-    endsAt: slot.endsAt,
-    second: slot.second,
+    parts: slot.parts,
     retentionDays: env.retentionDays,
     movedBy: "kundschaft",
     expectedStartsAt: booking.startsAt,
@@ -88,7 +87,7 @@ export async function selfRescheduleAction(
         durationMinutes: booking.lessonType.durationMinutes,
         capacity: booking.lessonType.capacity,
         byCustomer: true,
-        ...(booking.lessonType.capacity > 1 ? { endsAt: slot.endsAt, second: slot.second } : {}),
+        ...(booking.lessonType.capacity > 1 ? { parts: slot.parts } : {}),
       });
     }
   } catch (error) {

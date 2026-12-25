@@ -248,8 +248,7 @@ export async function rescheduleBookingAction(
     lessonType,
     staffId: entry.staffId,
     startsAt: slot.startsAt,
-    endsAt: slot.endsAt,
-    second: slot.second,
+    parts: slot.parts,
     retentionDays: env.retentionDays,
     movedBy: "fahrschule",
     expectedStartsAt: entry.startsAt,
@@ -283,7 +282,7 @@ export async function rescheduleBookingAction(
         durationMinutes: lessonType.durationMinutes,
         capacity: lessonType.capacity,
         byCustomer: false,
-        ...(lessonType.capacity > 1 ? { endsAt: slot.endsAt, second: slot.second } : {}),
+        ...(lessonType.capacity > 1 ? { parts: slot.parts } : {}),
       });
     } catch (error) {
       console.error("Mail zum verschobenen Termin konnte nicht versendet werden:", error);

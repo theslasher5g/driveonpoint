@@ -4,7 +4,8 @@ import { BookingForm } from "@/components/booking-form";
 import { FahrstundeSlotSelector } from "@/components/fahrstunde-slot-selector";
 import { MultiBookingForm } from "@/components/multi-booking-form";
 import { PageHeader } from "@/components/page-header";
-import { SecondDayLine } from "@/components/second-day";
+import { CourseDays, FurtherDays } from "@/components/course-days";
+import type { SlotPart } from "@/lib/course-parts";
 import {
   activePromotions,
   applyPromotions,
@@ -172,20 +173,14 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
 
   // Dritter Schritt (alle anderen Angebote): Termin steht, jetzt die Angaben.
   if (chosen) {
-    // Kurse: mit Zeitspanne und, falls es einen gibt, dem 2. Kurstag.
-    const firstDay = isCourse
-      ? `${formatDayLong(chosen.day)}, ${chosen.time}–${zurichTime(chosen.endsAt)} Uhr`
-      : `${formatDayLong(chosen.day)}, ${chosen.time} Uhr`;
-    const secondDay = chosen.second
-      ? `${formatDayLong(chosen.second.day)}, ${chosen.second.time}–${chosen.second.endTime} Uhr`
-      : null;
+    const days = chosen.parts.length;
     return (
       <>
         <PageHeader
           title="Deine Angaben"
           lead={
-            secondDay
-              ? `${lessonType.name} an zwei Tagen: ${firstDay} und ${secondDay}. Jetzt noch deine Angaben.`
+            days > 1
+              ? `${lessonType.name} an ${days} Tagen, ab ${formatDayLong(chosen.day)}. Jetzt noch deine Angaben.`
               : `${lessonType.name} am ${formatDayLong(chosen.day)} um ${chosen.time} Uhr. Jetzt noch deine Angaben.`
           }
         />
@@ -195,16 +190,11 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
               <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
                 <div>
                   <p className="font-bold text-lg">{lessonType.name}</p>
-                  {secondDay ? (
-                    <ul className="nums text-slate">
-                      <li>{firstDay} (1. Kurstag)</li>
-                      <li>{secondDay} (2. Kurstag)</li>
-                    </ul>
-                  ) : isCourse ? (
-                    <p className="nums text-slate">{firstDay}</p>
+                  {isCourse ? (
+                    <CourseDays parts={chosen.parts} />
                   ) : (
                     <p className="nums text-slate">
-                      {firstDay} · {lessonType.durationMinutes} Minuten
+                      {formatDayLong(chosen.day)}, {chosen.time} Uhr · {lessonType.durationMinutes} Minuten
                     </p>
                   )}
                 </div>
@@ -315,7 +305,7 @@ type ListEntry = {
   time: string;
   /** Kurse: Ende des (1.) Kurstags. */
   endTime: string | null;
-  second: { day: string; time: string; endTime: string } | null;
+  parts: SlotPart[];
   seatsLeft: number | null;
 };
 
@@ -345,16 +335,14 @@ function SlotList({
       day: slot.day,
       time: slot.time,
       endTime: isCourse ? zurichTime(slot.endsAt) : null,
-      second: slot.second,
+      parts: slot.parts,
       seatsLeft: slot.seatsLeft,
     })),
     ...full.map((session) => ({
       day: session.day,
       time: session.time,
       endTime: session.endTime,
-      second: session.second
-        ? { day: session.second.day, time: session.second.startTime, endTime: session.second.endTime }
-        : null,
+      parts: session.parts,
       seatsLeft: null,
     })),
   ].sort((a, b) => (a.day + a.time).localeCompare(b.day + b.time));
@@ -390,7 +378,7 @@ function SlotList({
                   >
                     {slot.time}
                     {slot.endTime && `–${slot.endTime}`}
-                    <SecondDayLine second={slot.second} />
+                    <FurtherDays parts={slot.parts} />
                     <span className="block text-fine font-normal">Ausgebucht, Warteliste</span>
                   </Link>
                 </li>
@@ -402,7 +390,7 @@ function SlotList({
                 >
                   {slot.time}
                   {slot.endTime && `–${slot.endTime}`}
-                  <SecondDayLine second={slot.second} />
+                  <FurtherDays parts={slot.parts} />
                   {isCourse && (
                     <span className="block text-fine font-normal opacity-75">
                       {slot.seatsLeft} {slot.seatsLeft === 1 ? "Platz" : "Plätze"}

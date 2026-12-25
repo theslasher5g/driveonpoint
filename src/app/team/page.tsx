@@ -1,8 +1,9 @@
+import { expandByDay } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { and, asc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
-import { isConfirmed } from "@/lib/booking";
+import { bookingTimes, isConfirmed, mayFallBetween } from "@/lib/booking";
 import { PASSWORD_CHANGE_PAGE, requireUser } from "@/lib/auth/guard";
 import { can } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
@@ -41,6 +42,9 @@ const REMEDY: Record<Problem["key"], string> = {
   aufraeumen: "Auf dem Server prüfen, ob die Cron-Aufträge laufen (README, Wenn etwas stillsteht).",
 };
 
+/** So viele Termine der nächsten 7 Tage stehen einzeln da. */
+const MAX_SHOWN = 60;
+
 export default async function TeamDashboard({
   searchParams,
 }: {
@@ -54,27 +58,24 @@ export default async function TeamDashboard({
   const weekEnd = addDays(today, 6);
   const seesEveryone = can(user.role, "verfuegbarkeit.alle");
 
-  // Dieselbe Bedingung für Liste und Zähler — die Liste ist begrenzt, damit
-  // eine volle Woche die Seite nicht sprengt; gezählt wird trotzdem alles.
-  // Ein Kurs über zwei Tage zählt an beiden, auch wenn der erste schon vorbei ist.
+  // Die Liste ist begrenzt, damit eine volle Woche die Seite nicht sprengt;
+  // gezählt wird trotzdem alles. Ein Kurs über mehrere Tage zählt an jedem,
+  // auch wenn der erste schon vorbei ist.
   const weekStart = zurichToInstant(today, "00:00");
   const weekStop = zurichToInstant(weekEnd, "23:59");
   const inWeek = (at: Date) => at >= weekStart && at <= weekStop;
-  const firstInWeek = and(gte(bookings.startsAt, weekStart), lte(bookings.startsAt, weekStop));
-  const secondInWeek = and(gte(bookings.secondStartsAt, weekStart), lte(bookings.secondStartsAt, weekStop));
   const weekFilter = and(
     isConfirmed(),
-    or(firstInWeek, secondInWeek),
+    mayFallBetween(weekStart, weekStop),
     seesEveryone ? undefined : eq(bookings.staffId, user.id),
   );
 
-  const [rows, weekTotal, ownOfferings, coveredOfferingIds, courseDateIds] = await Promise.all([
+  const [rows, ownOfferings, coveredOfferingIds, courseDateIds] = await Promise.all([
     db
       .select({
         id: bookings.id,
         reference: bookings.reference,
-        startsAt: bookings.startsAt,
-        secondStartsAt: bookings.secondStartsAt,
+        ...bookingTimes,
         status: bookings.status,
         customerName: bookings.customerName,
         customerPhone: bookings.customerPhone,
@@ -86,15 +87,7 @@ export default async function TeamDashboard({
       .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
       .leftJoin(staff, eq(staff.id, bookings.staffId))
       .where(weekFilter)
-      .orderBy(asc(bookings.startsAt))
-      .limit(60),
-    db
-      .select({
-        total: sql<number>`(count(*) filter (where ${firstInWeek}) + count(*) filter (where ${secondInWeek}))::int`,
-      })
-      .from(bookings)
-      .where(weekFilter)
-      .then((rows) => rows[0]?.total ?? 0),
+      .orderBy(asc(bookings.startsAt)),
     // Die eigenen Angebote, um sie gegen die eingetragene Verfügbarkeit
     // abzugleichen — ohne Zeiten kann dort niemand buchen.
     db
@@ -127,13 +120,16 @@ export default async function TeamDashboard({
       .then((rows) => rows.map((row) => row.id)),
   ]);
 
-  const upcoming = rows
-    .flatMap((row) => [
-      { ...row, part: row.secondStartsAt ? 1 : null },
-      ...(row.secondStartsAt ? [{ ...row, startsAt: row.secondStartsAt, part: 2 }] : []),
-    ])
+  const inThisWeek = expandByDay(rows)
+    .map(({ part, partIndex, partCount, ...row }) => ({
+      ...row,
+      startsAt: part.startsAt,
+      part: partCount > 1 ? partIndex + 1 : null,
+    }))
     .filter((entry) => inWeek(entry.startsAt))
     .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
+  const weekTotal = inThisWeek.length;
+  const upcoming = inThisWeek.slice(0, MAX_SHOWN);
 
   // Gedeckt ist ein Angebot durch eine Serie oder ein künftiges Datum —
   // bei Kursen wie bei Fahrstunden.

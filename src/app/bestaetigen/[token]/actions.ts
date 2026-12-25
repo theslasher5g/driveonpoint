@@ -1,5 +1,7 @@
 "use server";
 
+import { bookingParts } from "@/lib/course-parts";
+import { bookingTimes } from "@/lib/booking";
 import { and, eq, gt } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { record } from "@/lib/audit";
@@ -77,10 +79,7 @@ async function confirm(token: string) {
     .returning({
       reference: bookings.reference,
       cancelToken: bookings.cancelToken,
-      startsAt: bookings.startsAt,
-      endsAt: bookings.endsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
+      ...bookingTimes,
       lessonTypeId: bookings.lessonTypeId,
       priceRappen: bookings.priceRappen,
       customerName: bookings.customerName,
@@ -128,16 +127,8 @@ async function announce(confirmed: Awaited<ReturnType<typeof confirm>>): Promise
     time: zurichTime(entry.startsAt),
     reference: entry.reference,
     cancelToken: entry.cancelToken,
-    // Kurse: mit Ende und 2. Kurstag in Mail und Kalenderdatei.
-    ...(capacity > 1
-      ? {
-          endsAt: entry.endsAt,
-          second:
-            entry.secondStartsAt && entry.secondEndsAt
-              ? { startsAt: entry.secondStartsAt, endsAt: entry.secondEndsAt }
-              : null,
-        }
-      : {}),
+    // Kurse: mit Ende und allen Kurstagen in Mail und Kalenderdatei.
+    ...(capacity > 1 ? { parts: bookingParts(entry) } : {}),
   }));
 
   // Ein Mailproblem darf die Bestätigung nicht zurücknehmen — die Seite

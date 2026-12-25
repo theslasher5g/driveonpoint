@@ -14,6 +14,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import type { CourseDay } from "../course-parts";
 
 /**
  * admin     — alles, inklusive Mitarbeiterverwaltung
@@ -120,6 +121,9 @@ export const trustedBrowsers = pgTable(
   },
   (t) => [index("trusted_browsers_staff_idx").on(t.staffId)],
 );
+
+/** Wie bezahlt wurde. "abo": die Lektion stammt aus einem bezahlten Abo. */
+export type PaymentMethod = "twint" | "karte" | "bar" | "rechnung" | "abo";
 
 export const lessonTypes = pgTable(
   "lesson_types",
@@ -246,11 +250,15 @@ export const availabilityRules = pgTable(
     weekday: smallint("weekday").notNull(),
     startTime: time("start_time").notNull(),
     endTime: time("end_time").notNull(),
-    // Kurse über zwei Tage (VKU an zwei Abenden, Nothelfer Freitag und
-    // Samstag): der 2. Kurstag so viele Tage später, mit eigener Zeit.
+    // 2. Kurstag, so viele Tage später, mit eigener Zeit. Steht doppelt: auch
+    // in further_days, siehe dort.
     secondDayOffset: smallint("second_day_offset"),
     secondStartTime: time("second_start_time"),
     secondEndTime: time("second_end_time"),
+    // Alle weiteren Kurstage, der 2. inbegriffen. Nur über
+    // lib/course-parts.ts lesen und schreiben; second_* bleibt daneben
+    // gefüllt, damit die vorherige Version der Anwendung weiterläuft.
+    furtherDays: jsonb("further_days").$type<CourseDay[]>().notNull().default([]),
     validFrom: date("valid_from"),
     validUntil: date("valid_until"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -287,6 +295,10 @@ export const availabilityExceptions = pgTable(
     secondDayOffset: smallint("second_day_offset"),
     secondStartTime: time("second_start_time"),
     secondEndTime: time("second_end_time"),
+    // Alle weiteren Kurstage, der 2. inbegriffen. Nur über
+    // lib/course-parts.ts lesen und schreiben; second_* bleibt daneben
+    // gefüllt, damit die vorherige Version der Anwendung weiterläuft.
+    furtherDays: jsonb("further_days").$type<CourseDay[]>().notNull().default([]),
     // true = zusätzlich verfügbar, false = an diesem Tag blockiert
     available: boolean("available").notNull(),
     // Ein einzelner Termin einer Kursserie fällt aus (abgesagt oder auf ein
@@ -314,6 +326,8 @@ export const bookings = pgTable(
     // 2. Kurstag bei Kursen über zwei Tage; sonst leer.
     secondStartsAt: timestamp("second_starts_at", { withTimezone: true }),
     secondEndsAt: timestamp("second_ends_at", { withTimezone: true }),
+    // Alle weiteren Kurstage, wie bei den Regeln (lib/course-parts.ts).
+    furtherDays: jsonb("further_days").$type<CourseDay[]>().notNull().default([]),
     status: bookingStatus("status").notNull().default("angefragt"),
 
     // Personendaten. Werden durch den Aufräumlauf geleert, sobald
@@ -364,6 +378,8 @@ export const bookings = pgTable(
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
     /** Wann die Erinnerung vor dem Termin verschickt wurde — nie doppelt. */
     reminderSentAt: timestamp("reminder_sent_at", { withTimezone: true }),
+    /** Für welchen Kurstag (2, 3, 4) zuletzt eine Erinnerung ging. */
+    followupRemindedDay: smallint("followup_reminded_day"),
     /**
      * Im Team als "nicht erschienen" markiert. Laut AGB wie eine
      * kurzfristige Absage verrechenbar, deshalb in der Buchhaltung getrennt
@@ -372,6 +388,11 @@ export const bookings = pgTable(
     noShowAt: timestamp("no_show_at", { withTimezone: true }),
     priceRappen: integer("price_rappen").notNull().default(0),
     appliedPromotionLabel: text("applied_promotion_label"),
+    /** Bezahlt seit; leer = offen. Belege führt weiterhin das Kassen- bzw. Bankkonto. */
+    paidAt: timestamp("paid_at", { withTimezone: true }),
+    paymentMethod: text("payment_method").$type<PaymentMethod>(),
+    /** Verrechenbarer Ausfall, auf den die Fahrschule verzichtet (Arztzeugnis, Kulanz). */
+    chargeWaivedAt: timestamp("charge_waived_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

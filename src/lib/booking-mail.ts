@@ -1,4 +1,5 @@
 import "server-only";
+import { partLabel, singlePart, type SlotPart } from "./course-parts";
 import { env } from "./env";
 import { buildInvite } from "./ics";
 import { escapeHtml, mailLayout, sendMail, type Mail } from "./mail";
@@ -43,31 +44,26 @@ function meetingPointLocation(capacity: number): string | undefined {
 }
 
 /**
- * Kurse dauern, wie sie eingetragen sind, und gehen manchmal über zwei Tage
- * (VKU an zwei Abenden, Nothelfer Freitag und Samstag). Ohne diese Angaben
+ * Kurse dauern, wie sie eingetragen sind, und gehen manchmal über mehrere
+ * Tage (VKU an vier Tagen, Nothelfer Freitag und Samstag). Ohne diese Angabe
  * gilt die feste Dauer des Angebots, wie bei einer Fahrstunde.
  */
-export type CourseParts = {
-  endsAt?: Date | null;
-  second?: { startsAt: Date; endsAt: Date } | null;
-};
+export type CourseParts = { parts?: SlotPart[] };
 
-/** "Montag, 28. September 2026, 18:00–21:00 Uhr (1. Kurstag)" usw. */
-function whenLines(startsAt: Date, parts: CourseParts = {}): string[] {
-  const span = (from: Date, to: Date) =>
-    `${formatDayLong(zurichDay(from))}, ${zurichTime(from)}–${zurichTime(to)} Uhr`;
-  const first = parts.endsAt
-    ? span(startsAt, parts.endsAt)
-    : `${formatDayLong(zurichDay(startsAt))}, ${zurichTime(startsAt)} Uhr`;
-  if (!parts.second) return [first];
-  return [`${first} (1. Kurstag)`, `${span(parts.second.startsAt, parts.second.endsAt)} (2. Kurstag)`];
+/** "Montag, 28. September 2026, 18:00–20:00 Uhr (1. Kurstag)" usw. */
+function whenLines(startsAt: Date, { parts }: CourseParts = {}): string[] {
+  if (!parts) return [`${formatDayLong(zurichDay(startsAt))}, ${zurichTime(startsAt)} Uhr`];
+  return parts.map((part, index) => {
+    const label = partLabel(index, parts.length);
+    return `${formatDayLong(part.day)}, ${part.time}–${part.endTime} Uhr${label && ` (${label})`}`;
+  });
 }
 
-/** "45 Minuten" oder "2 Kurstage" — für die Zeile "Dauer". */
-function durationLabel(startsAt: Date, durationMinutes: number, parts: CourseParts = {}): string {
-  if (parts.second) return "2 Kurstage";
-  const minutes = parts.endsAt
-    ? Math.round((parts.endsAt.getTime() - startsAt.getTime()) / 60_000)
+/** "45 Minuten" oder "4 Kurstage" — für die Zeile "Dauer". */
+function durationLabel(durationMinutes: number, { parts }: CourseParts = {}): string {
+  if (parts && parts.length > 1) return `${parts.length} Kurstage`;
+  const minutes = parts
+    ? Math.round((parts[0].endsAt.getTime() - parts[0].startsAt.getTime()) / 60_000)
     : durationMinutes;
   return minutes % 60 === 0 && minutes >= 120 ? `${minutes / 60} Stunden` : `${minutes} Minuten`;
 }
@@ -84,28 +80,20 @@ function calendarAttachment(
   location: string | undefined,
 ): NonNullable<Mail["attachments"]> {
   const now = new Date();
-  // Ein Kurs über zwei Tage ergibt zwei Einträge im Kalender.
+  // Ein Kurs über mehrere Tage ergibt einen Kalendereintrag je Tag.
   const parts = appointments.flatMap((entry) => {
     const startsAt = zurichToInstant(entry.day, entry.time);
-    const first = {
-      entry,
-      uid: `${entry.reference}@${site.domain}`,
-      startsAt,
-      endsAt: entry.endsAt ?? new Date(startsAt.getTime() + durationMinutes * 60_000),
-      suffix: entry.second ? " (1. Kurstag)" : "",
-    };
-    return entry.second
-      ? [
-          first,
-          {
-            entry,
-            uid: `${entry.reference}-2@${site.domain}`,
-            startsAt: entry.second.startsAt,
-            endsAt: entry.second.endsAt,
-            suffix: " (2. Kurstag)",
-          },
-        ]
-      : [first];
+    const days = entry.parts ?? [singlePart(startsAt, new Date(startsAt.getTime() + durationMinutes * 60_000))];
+    return days.map((part, index) => {
+      const label = partLabel(index, days.length);
+      return {
+        entry,
+        uid: `${entry.reference}${index > 0 ? `-${index + 1}` : ""}@${site.domain}`,
+        startsAt: part.startsAt,
+        endsAt: part.endsAt,
+        suffix: label && ` (${label})`,
+      };
+    });
   });
   const ics = buildInvite(
     parts.map(({ entry, uid, startsAt, endsAt, suffix }) => {
@@ -160,7 +148,7 @@ export async function sendBookingConfirmation(details: {
 } & CourseParts): Promise<void> {
   const startsAt = zurichToInstant(details.day, details.time);
   const when = whenLines(startsAt, details);
-  const duration = durationLabel(startsAt, details.durationMinutes, details);
+  const duration = durationLabel(details.durationMinutes, details);
   const cancelUrl = `${env.appUrl}/absagen/${details.cancelToken}`;
   const moveUrl = `${env.appUrl}/verschieben/${details.cancelToken}`;
 
@@ -608,6 +596,53 @@ export async function sendConfirmationRequest(details: {
 }
 
 /**
+ * Erinnerung vor einem weiteren Kurstag. Ohne Links zum Absagen oder
+ * Verschieben: der Kurs läuft schon, und wer einen Block verpasst, muss das
+ * mit der Fahrschule klären.
+ */
+export async function sendCourseDayReminder(details: {
+  to: string;
+  name: string;
+  reference: string;
+  lessonName: string;
+  parts: SlotPart[];
+  /** Welcher Kurstag ansteht, ab 0 gezählt. */
+  index: number;
+}): Promise<void> {
+  const part = details.parts[details.index];
+  const label = partLabel(details.index, details.parts.length);
+  const when = `${formatDayLong(part.day)}, ${part.time}–${part.endTime} Uhr`;
+  const last = details.index === details.parts.length - 1;
+  const outro = `${last ? "Es ist der letzte Kurstag. " : ""}Kannst du nicht kommen, ruf uns bitte vorher an: ${site.contact.phone}`;
+
+  await sendMail({
+    to: details.to,
+    subject: `Erinnerung: ${label} am ${formatDayLong(part.day)}`,
+    text: [
+      `Hallo ${details.name}`,
+      "",
+      `Bald geht es weiter mit deinem Kurs bei ${site.name}:`,
+      "",
+      `${details.lessonName}, ${label}`,
+      when,
+      `Referenz: ${details.reference}`,
+      "",
+      ...meetingPointLines(2),
+      "",
+      outro,
+    ].join("\n"),
+    html: mailLayout(
+      `Erinnerung an den ${label}`,
+      `<p style="margin:0 0 16px;">Hallo ${escapeHtml(details.name)}</p>
+<p style="margin:0 0 6px;font-weight:700;">${escapeHtml(details.lessonName)}, ${escapeHtml(label)}</p>
+<p style="margin:0 0 20px;">${escapeHtml(when)}<br><span style="color:#515052;font-size:14px;">Referenz ${escapeHtml(details.reference)}</span></p>
+${meetingPointHtml(2)}
+<p style="margin:0;color:#515052;">${escapeHtml(outro)}</p>`,
+    ),
+  });
+}
+
+/**
  * Erinnerung rund einen Tag vor dem Termin. Geht so früh raus, dass die
  * kostenlose Absage meist noch möglich ist — wer merkt, dass es nicht
  * passt, gibt den Platz frei, statt einfach nicht zu erscheinen.
@@ -629,8 +664,8 @@ export async function sendBookingReminder(details: {
   const time = zurichTime(details.startsAt);
   const when = whenLines(details.startsAt, details);
   const duration =
-    details.durationMinutes || details.endsAt || details.second
-      ? durationLabel(details.startsAt, details.durationMinutes ?? 0, details)
+    details.durationMinutes || details.parts
+      ? durationLabel(details.durationMinutes ?? 0, details)
       : null;
   const cancelUrl = `${env.appUrl}/absagen/${details.cancelToken}`;
   const moveUrl = `${env.appUrl}/verschieben/${details.cancelToken}`;
@@ -895,7 +930,7 @@ export async function sendRescheduleConfirmation(details: {
 } & CourseParts): Promise<void> {
   const newStartsAt = zurichToInstant(details.day, details.time);
   const when = whenLines(newStartsAt, details).join(" und ");
-  const duration = durationLabel(newStartsAt, details.durationMinutes, details);
+  const duration = durationLabel(details.durationMinutes, details);
   const before = `${formatDayLong(zurichDay(details.previousStartsAt))}, ${zurichTime(details.previousStartsAt)} Uhr`;
   const cancelUrl = `${env.appUrl}/absagen/${details.cancelToken}`;
   const moveUrl = `${env.appUrl}/verschieben/${details.cancelToken}`;

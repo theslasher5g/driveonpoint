@@ -140,8 +140,7 @@ async function createManualBooking(
           lessonType,
           staffId: input.person,
           startsAt: slot.startsAt,
-          endsAt: slot.endsAt,
-          second: slot.second,
+          parts: slot.parts,
           customerName: input.name,
           customerEmail: input.email ?? "",
           customerPhone: input.telefon,
@@ -190,10 +189,8 @@ async function createManualBooking(
           durationMinutes: lessonType.durationMinutes,
           priceRappen: priced.finalRappen,
           capacity: lessonType.capacity,
-          // Kurse: mit Ende und 2. Kurstag in Mail und Kalenderdatei.
-          ...(lessonType.capacity > 1 && firstSlot
-            ? { endsAt: firstSlot.endsAt, second: firstSlot.second }
-            : {}),
+          // Kurse: mit Ende und allen Kurstagen in Mail und Kalenderdatei.
+          ...(lessonType.capacity > 1 && firstSlot ? { parts: firstSlot.parts } : {}),
         });
       } else {
         await sendMultiBookingConfirmation({

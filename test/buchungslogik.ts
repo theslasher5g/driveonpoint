@@ -12,6 +12,9 @@
  * wieder. Nur gegen eine Entwicklungsdatenbank laufen lassen, niemals gegen
  * den laufenden Betrieb. Bei NODE_ENV=production bricht er von selbst ab.
  */
+import { bookingsDuringAbsence } from "@/lib/absence-conflicts";
+import { bookingColumns, bookingParts, expandByDay, partsOf, sessionColumns } from "@/lib/course-parts";
+import { TESTKURS, testkursAnlegen, testkursLoeschen } from "./testkurs";
 import { and, eq, gte, inArray, like } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
@@ -27,7 +30,7 @@ import {
 } from "@/lib/db/schema";
 import { randomBytes } from "node:crypto";
 import { accountingReport } from "@/lib/accounting";
-import { createBooking, findSlots, lessonTypeBySlug, moveBooking, newConfirmToken } from "@/lib/booking";
+import { createBooking, findSlots, lessonTypeBySlug, mayFallBetween, moveBooking, newConfirmToken } from "@/lib/booking";
 import { markError, markOk } from "@/lib/checks";
 import { cancelCourseSession } from "@/lib/course-cancel";
 import { keepBookedSessions } from "@/lib/course-dates";
@@ -38,7 +41,7 @@ import { describeRule, occurrences, ruleAppliesOn } from "@/lib/availability-rul
 import { currentProblems } from "@/lib/monitoring";
 import { offeringGap, shouldAlert } from "@/lib/offering-gaps";
 import { requestReviews } from "@/lib/reviews";
-import { deleteExpiredRequests, sendDueReminders } from "@/lib/reminders";
+import { deleteExpiredRequests, sendCourseDayReminders, sendDueReminders } from "@/lib/reminders";
 import { addDays, todayInZurich, zurichDay, zurichTime, zurichToInstant, zurichWeekday } from "@/lib/time";
 import { fullCourseSessions, isSessionFull, notifyWaitlist, removeFromWaitlist } from "@/lib/waitlist";
 
@@ -126,6 +129,7 @@ async function cleanup() {
     await db.delete(staffLessonTypes).where(inArray(staffLessonTypes.staffId, ids));
     await db.delete(staff).where(inArray(staff.id, ids));
   }
+  await testkursLoeschen();
 }
 
 async function book(
@@ -187,7 +191,7 @@ async function main() {
     .returning({ id: staff.id });
 
   const fahrstunde = (await lessonTypeBySlug("fahrstunde"))!;
-  const vku = (await lessonTypeBySlug("vku"))!;
+  const vku = await testkursAnlegen();
 
   // Ein Tag weit genug in der Zukunft, damit die Vorlaufzeiten (24 h / 48 h)
   // keine Termine wegschneiden.
@@ -264,19 +268,19 @@ async function main() {
   check(`${vku.capacity} freie Plätze`, vkuSlots[0]?.seatsLeft, vku.capacity);
 
   const kurs = vkuSlots[0];
-  await book("vku", personA.id, kurs.startsAt, "V1");
+  await book(TESTKURS, personA.id, kurs.startsAt, "V1");
   vkuSlots = await findSlots({ lessonType: vku, fromDay: day, days: 1 });
   check("nach einer Anmeldung ein Platz weniger", vkuSlots[0]?.seatsLeft, vku.capacity - 1);
 
   for (let i = 2; i <= vku.capacity; i += 1) {
-    const result = await book("vku", personA.id, kurs.startsAt, `V${i}`);
+    const result = await book(TESTKURS, personA.id, kurs.startsAt, `V${i}`);
     if (!result.ok) console.log(`         Anmeldung ${i} abgewiesen: ${result.message}`);
   }
 
   vkuSlots = await findSlots({ lessonType: vku, fromDay: day, days: 1 });
   check("ausgebuchter Kurs verschwindet", vkuSlots.length, 0);
 
-  const overbook = await book("vku", personA.id, kurs.startsAt, "V-zuviel");
+  const overbook = await book(TESTKURS, personA.id, kurs.startsAt, "V-zuviel");
   check("Anmeldung über die Kapazität hinaus wird abgewiesen", overbook.ok, false);
 
   // ===================================================================
@@ -306,7 +310,7 @@ async function main() {
     false,
   );
 
-  const vkuDoppel = await book("vku", personB.id, sechs.startsAt, "D-vku");
+  const vkuDoppel = await book(TESTKURS, personB.id, sechs.startsAt, "D-vku");
   check(
     "VKU-Anmeldung auf die belegte Zeit muss abgewiesen werden",
     vkuDoppel.ok,
@@ -335,7 +339,7 @@ async function main() {
 
   const kursA = (await findSlots({ lessonType: vku, fromDay: tagE, days: 1, staffId: personA.id }))[0];
   check("Kurstermin für Person A vorhanden", kursA?.time, "18:00");
-  await book("vku", personA.id, kursA.startsAt, "E1");
+  await book(TESTKURS, personA.id, kursA.startsAt, "E1");
 
   const nachKurs = await findSlots({ lessonType: fahrstunde, fromDay: tagE, days: 1, staffId: personA.id });
   const abends = nachKurs.filter((s) => s.time >= "18:00").map((s) => s.time);
@@ -516,7 +520,7 @@ async function main() {
   check("noch nicht ausgebucht", await isSessionFull(vku, tagL, "18:00"), false);
   const plaetze = kursL.seatsLeft;
   for (let index = 0; index < plaetze; index += 1) {
-    await book("vku", personA.id, kursL.startsAt, `L${index + 1}`);
+    await book(TESTKURS, personA.id, kursL.startsAt, `L${index + 1}`);
   }
   const vollL = await fullCourseSessions(vku, tagL, 1);
   check("voller Kurs erscheint als ausgebucht", vollL.map((session) => session.time), ["18:00"]);
@@ -620,7 +624,7 @@ async function main() {
   const kursN = (await findSlots({ lessonType: vku, fromDay: tagN, days: 1, staffId: personA.id })).find(
     (slot) => slot.time === "18:00",
   )!;
-  for (const who of ["N1", "N2", "N3"]) await book("vku", personA.id, kursN.startsAt, who);
+  for (const who of ["N1", "N2", "N3"]) await book(TESTKURS, personA.id, kursN.startsAt, who);
   await db.insert(waitlistEntries).values({
     lessonTypeId: vku.id,
     startsAt: kursN.startsAt,
@@ -728,7 +732,7 @@ async function main() {
   const kursQ = (await findSlots({ lessonType: vku, fromDay: tagQ, days: 1, staffId: personA.id })).find(
     (slot) => slot.time === "18:00",
   )!;
-  for (const who of ["Q1", "Q2"]) await book("vku", personA.id, kursQ.startsAt, who);
+  for (const who of ["Q1", "Q2"]) await book(TESTKURS, personA.id, kursQ.startsAt, who);
   await db.insert(waitlistEntries).values({
     lessonTypeId: vku.id,
     startsAt: kursQ.startsAt,
@@ -989,7 +993,7 @@ async function main() {
 
   check("nach der Absage ist die Zeit für Fahrstunden wieder frei", (await fahrV()) > 0, true);
 
-  const anmeldungV = await book("vku", personC.id, zurichToInstant(tagV, "18:00"), "V1");
+  const anmeldungV = await book(TESTKURS, personC.id, zurichToInstant(tagV, "18:00"), "V1");
   check("Anmeldung für den ersten Serientermin", anmeldungV.ok, true);
   await db.transaction(async (tx) => {
     await keepBookedSessions(tx, serie);
@@ -1023,7 +1027,7 @@ async function main() {
   const vkuW = (await findSlots({ lessonType: vku, fromDay: tagW, days: 1, staffId: personC.id }))[0];
   check(
     "Kurstermin mit 2. Kurstag zwei Tage später, Ende wie eingetragen",
-    vkuW && [vkuW.time, zurichTime(vkuW.endsAt), vkuW.second?.day, vkuW.second?.time, vkuW.second?.endTime],
+    vkuW && [vkuW.time, zurichTime(vkuW.endsAt), vkuW.parts[1]?.day, vkuW.parts[1]?.time, vkuW.parts[1]?.endTime],
     ["18:00", "21:30", addDays(tagW, 2), "18:00", "21:30"],
   );
 
@@ -1042,8 +1046,7 @@ async function main() {
     lessonType: vku,
     staffId: personC.id,
     startsAt: vkuW.startsAt,
-    endsAt: vkuW.endsAt,
-    second: vkuW.second,
+    parts: vkuW.parts,
     customerName: `${MARK} W1`,
     customerEmail: "",
     customerPhone: "079 000 00 00",
@@ -1079,14 +1082,14 @@ async function main() {
   const formAusTermin = await courseShape(vku.id, vkuW.startsAt, vku.durationMinutes);
   check(
     "Kursform aus dem Kurstermin",
-    [formAusTermin.windowMinutes, formAusTermin.second?.secondDayOffset],
+    [formAusTermin.windowMinutes, formAusTermin.days[0]?.offset],
     [210, 2],
   );
   await db.delete(availabilityExceptions).where(eq(availabilityExceptions.id, zweiTage.id));
   const formAusBuchung = await courseShape(vku.id, vkuW.startsAt, vku.durationMinutes);
   check(
     "Kursform ohne Kurstermin: aus der Anmeldung, 2. Kurstag bleibt",
-    [formAusBuchung.windowMinutes, formAusBuchung.second?.secondDayOffset, formAusBuchung.second?.secondStartTime],
+    [formAusBuchung.windowMinutes, formAusBuchung.days[0]?.offset, formAusBuchung.days[0]?.start],
     [210, 2, "18:00"],
   );
   const [zweiTageWieder] = await db
@@ -1152,6 +1155,97 @@ async function main() {
     [zurichDay(nachher.startsAt), nachher.second && zurichDay(nachher.second)],
     [addDays(tagW, 14), addDays(tagW, 16)],
   );
+
+  // ===================================================================
+  console.log("\nSZENARIO Y — VKU ab 2027: vier Blöcke an vier Tagen");
+  // ===================================================================
+  const vkuNeu = (await lessonTypeBySlug("vku"))!;
+  await db.insert(staffLessonTypes).values({ staffId: personC.id, lessonTypeId: vkuNeu.id }).onConflictDoNothing();
+  // Der dritte Abend liegt nach der Umstellung auf Sommerzeit (28. März 2027),
+  // der Kurs beginnt darum immer vor dem letzten Märzsonntag.
+  const naechsterMaerz = (() => {
+    const jahr = Number(todayInZurich().slice(0, 4));
+    const tag = (j: number) => {
+      let montag = `${j}-03-31`;
+      while (zurichWeekday(montag) !== 0) montag = addDays(montag, -1);
+      return addDays(montag, -13);
+    };
+    return [jahr, jahr + 1].map(tag).find((d) => d >= "2027-01-01" && d > addDays(todayInZurich(), 5))!;
+  })();
+  const wocheY = [7, 14, 21].map((offset) => ({ offset, start: "18:00", end: "20:00" }));
+  const eintragen = async (tag: string, further: typeof wocheY, ende = "20:00") => {
+    const [row] = await db
+      .insert(availabilityExceptions)
+      .values({ staffId: personC.id, lessonTypeId: vkuNeu.id, day: tag, startTime: "18:00", endTime: ende, ...sessionColumns(further), available: true })
+      .returning({ id: availabilityExceptions.id });
+    createdCourseDates.push(row.id);
+    return row.id;
+  };
+  await eintragen(naechsterMaerz, wocheY);
+  const amTag = async (tag: string) => findSlots({ lessonType: vkuNeu, fromDay: tag, days: 1, staffId: personC.id });
+  const [vkuY] = await amTag(naechsterMaerz);
+  check(
+    "vier Kurstage, alle um 18 Uhr, auch nach der Zeitumstellung",
+    vkuY?.parts.map((part) => `${part.day} ${zurichTime(part.startsAt)}`),
+    [0, 7, 14, 21].map((offset) => `${addDays(naechsterMaerz, offset)} 18:00`),
+  );
+  const alteForm = await eintragen(addDays(naechsterMaerz, 1), [{ offset: 2, start: "18:00", end: "21:00" }], "21:00");
+  check("alter VKU über zwei Abende wird nicht mehr angeboten", (await amTag(addDays(naechsterMaerz, 1))).length, 0);
+  await db.delete(availabilityExceptions).where(eq(availabilityExceptions.id, alteForm));
+
+  const kundeY = { customerName: `${MARK} Y1`, customerEmail: "", customerPhone: "079 000 00 00", priceRappen: 0, retentionDays: 30 };
+  const gebuchtY = await createBooking({ lessonType: vkuNeu, staffId: personC.id, startsAt: vkuY.startsAt, parts: vkuY.parts, mustBeOffered: true, ...kundeY });
+  const refY = "reference" in gebuchtY ? gebuchtY.reference : "";
+  const lesen = async () => (await db.select().from(bookings).where(eq(bookings.reference, refY)))[0];
+  check("Buchung kennt alle vier Kurstage", bookingParts(await lesen()).length, 4);
+
+  const vierter = addDays(naechsterMaerz, 21);
+  await addCourseDate(personC.id, fahrstunde.id, vierter, "17:00", "22:00");
+  check(
+    "4. Kurstag sperrt Fahrstunden am Abend",
+    (await findSlots({ lessonType: fahrstunde, fromDay: vierter, days: 1, staffId: personC.id })).filter(
+      (slot) => slot.endsAt > zurichToInstant(vierter, "17:45") && slot.startsAt < zurichToInstant(vierter, "20:15"),
+    ).length,
+    0,
+  );
+  const imVierten = await createBooking({ lessonType: fahrstunde, staffId: personC.id, startsAt: zurichToInstant(vierter, "19:00"), ...kundeY, customerName: `${MARK} Y2` });
+  check("Fahrstunde am 4. Kurstag wird auch in der letzten Prüfung abgewiesen", "error" in imVierten, true);
+  const konfliktY = await bookingsDuringAbsence({ staffId: personC.id, days: [addDays(naechsterMaerz, 14)], from: "00:00", to: "23:59" });
+  check("Abwesenheit am 3. Kurstag nennt den 3. Kurstag", konfliktY.map((entry) => entry.courseDays), [[3]]);
+
+  const umzugY = await moveCourseSession({ lessonTypeId: vkuNeu.id, startsAt: vkuY.startsAt, newDay: addDays(naechsterMaerz, 2), newTime: "17:30", message: null });
+  const nachUmzug = bookingParts(await lesen());
+  check(
+    "ganzen VKU verschieben: alle vier Tage wandern mit",
+    ["ok" in umzugY, nachUmzug.map((part) => `${part.day} ${part.time}–${part.endTime}`)],
+    [true, [`${addDays(naechsterMaerz, 2)} 17:30–19:30`, ...[9, 16, 23].map((offset) => `${addDays(naechsterMaerz, offset)} 18:00–20:00`)]],
+  );
+
+  // Laufender Kurs: 1. und 2. Kurstag vorbei, der 3. in gut 26 Stunden.
+  const dritter = new Date(Date.now() + 26 * HOUR);
+  const tagDrei = zurichDay(dritter);
+  const zeitDrei = `${zurichTime(dritter).slice(0, 2)}:00`;
+  const endeDrei = `${zurichTime(dritter).slice(0, 2)}:59`;
+  const laufend = partsOf(addDays(tagDrei, -14), zeitDrei, endeDrei, wocheY.map(({ offset }) => ({ offset, start: zeitDrei, end: endeDrei })));
+  await db
+    .update(bookings)
+    .set({ ...bookingColumns(laufend), customerEmail: "pruefstand-kurstag@example.invalid", reviewConsent: true, confirmedAt: new Date(Date.now() - 30 * 24 * HOUR) })
+    .where(eq(bookings.reference, refY));
+  if (process.env.SMTP_HOST) {
+    const laeufe = await Promise.all([sendCourseDayReminders(), sendCourseDayReminders()]);
+    check("Erinnerung an den 3. Kurstag: genau eine, auch bei zwei Läufen gleichzeitig", laeufe[0] + laeufe[1], 1);
+    check("kein zweiter Versand im nächsten Lauf", await sendCourseDayReminders(), 0);
+    const vorherLink = process.env.GOOGLE_REVIEW_URL;
+    process.env.GOOGLE_REVIEW_URL = "https://g.page/r/pruefstand/review";
+    const mitten = await requestReviews([(await lesen()).id]);
+    check("mitten im Kurs wird nicht um eine Bewertung gebeten", [mitten.sent, mitten.notEligible], [0, 1]);
+    if (vorherLink === undefined) delete process.env.GOOGLE_REVIEW_URL;
+    else process.env.GOOGLE_REVIEW_URL = vorherLink;
+  }
+  const imFenster = expandByDay(
+    await db.select().from(bookings).where(and(eq(bookings.reference, refY), mayFallBetween(zurichToInstant(addDays(tagDrei, 7), "00:00"), zurichToInstant(addDays(tagDrei, 7), "23:59")))),
+  ).filter((entry) => entry.part.day === addDays(tagDrei, 7));
+  check("4. Kurstag erscheint drei Wochen nach dem ersten in der Übersicht", imFenster.map((entry) => entry.partIndex + 1), [4]);
 
   // ===================================================================
   console.log("\nSZENARIO R — Bitte um Google-Bewertung");

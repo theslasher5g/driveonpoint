@@ -1,15 +1,28 @@
 import "server-only";
 import { and, eq, gte, inArray, isNull, lte, notInArray, or } from "drizzle-orm";
-import { occupiesTime } from "./booking";
+import { bookingTimes, occupiesTime } from "./booking";
 import { sendRescheduleConfirmation, sendWaitlistMoved } from "./booking-mail";
 import { courseSession, lockCourseStaff } from "./course-cancel";
-import { SECOND_DAY_MAX_OFFSET, secondPartOf, type SecondPart, type SecondPartSource } from "./availability-rules";
 import { courseWindows, sessionSources } from "./course-dates";
+import {
+  bookingColumns,
+  bookingDays,
+  bookingParts,
+  COURSE_MAX_OFFSET,
+  courseFormatError,
+  lastEnd,
+  partsOf,
+  partsOverlap,
+  sessionColumns,
+  sessionDays,
+  type CourseDay,
+  type SlotPart,
+} from "./course-parts";
 import { db } from "./db";
 import { availabilityExceptions, bookings, lessonTypes, staff, waitlistEntries, type LessonType } from "./db/schema";
 import { env } from "./env";
 import type { Executor, Tx } from "./staff-lock";
-import { addDays, daysBetween, formatDayShort, minutesSinceMidnight, zurichDay, zurichTime, zurichToInstant } from "./time";
+import { addDays, formatDayShort, minutesSinceMidnight, zurichDay, zurichTime, zurichToInstant } from "./time";
 
 /**
  * Einen ganzen Kurstermin auf ein anderes Datum legen — statt abzusagen und
@@ -25,35 +38,28 @@ function toTime(minutes: number): string {
 type Sources = Awaited<ReturnType<typeof sessionSources>>;
 type Source = Sources["dates"][number] | Sources["rules"][number];
 type Participant = Awaited<ReturnType<typeof courseSession>>["participants"][number];
-/** Länge des (1.) Kurstags und der 2. Kurstag als Abstand mit Zeiten. */
-type Shape = { windowMinutes: number; second: SecondPartSource | null };
+/** Länge des 1. Kurstags und die weiteren als Abstand mit Zeiten. */
+type Shape = { windowMinutes: number; days: CourseDay[] };
 
 function shapeOfSource(source: Source): Shape {
   return {
     windowMinutes:
       minutesSinceMidnight(source.endTime.slice(0, 5)) - minutesSinceMidnight(source.startTime.slice(0, 5)),
-    second: source.secondDayOffset ? source : null,
+    days: sessionDays(source),
   };
 }
 
 function shapeOfBooking(booked: Participant, startsAt: Date): Shape {
   return {
     windowMinutes: Math.round((booked.endsAt.getTime() - startsAt.getTime()) / 60_000),
-    second:
-      booked.secondStartsAt && booked.secondEndsAt
-        ? {
-            secondDayOffset: daysBetween(zurichDay(startsAt), zurichDay(booked.secondStartsAt)),
-            secondStartTime: zurichTime(booked.secondStartsAt),
-            secondEndTime: zurichTime(booked.secondEndsAt),
-          }
-        : null,
+    days: bookingDays(booked),
   };
 }
 
 /**
  * Wie ein Kurstermin aussieht. Aus dem Eintrag unter Verfügbarkeit; fehlt der
  * (etwa weil die Serie inzwischen gelöscht ist), aus den Anmeldungen — so
- * verlieren die Angemeldeten ihren 2. Kurstag nicht. Die Seite zum
+ * verlieren die Angemeldeten ihre weiteren Kurstage nicht. Die Seite zum
  * Verschieben zeigt damit genau das an, was beim Verschieben passiert.
  */
 export async function courseShape(
@@ -67,19 +73,12 @@ export async function courseShape(
   const [booked] = (await courseSession(lessonTypeId, startsAt)).participants;
   return {
     sources,
-    ...(booked ? shapeOfBooking(booked, startsAt) : { windowMinutes: fallbackMinutes, second: null }),
+    ...(booked ? shapeOfBooking(booked, startsAt) : { windowMinutes: fallbackMinutes, days: [] }),
   };
 }
 
 /** Eine Kursleitung (oder die Anmeldungen ohne) mit ihrer neuen Zeit. */
-type Group = {
-  staffId: string | null;
-  endTime: string;
-  endMinutes: number;
-  secondPart: SecondPart | null;
-  endsAt: Date;
-  second: { startsAt: Date; endsAt: Date } | null;
-};
+type Group = { staffId: string | null; parts: SlotPart[] };
 
 type MoveInput = {
   lessonTypeId: string;
@@ -131,8 +130,7 @@ export async function moveCourseSession({
         capacity: lessonType.capacity,
         byCustomer: false,
         message,
-        endsAt: entry.group.endsAt,
-        second: entry.group.second,
+        parts: entry.group.parts,
       });
     } catch (error) {
       mailsFailed += 1;
@@ -188,7 +186,7 @@ async function moveInLock(
   // Der Kurstermin unter Verfügbarkeit gibt das Zeitfenster vor (etwa
   // 18–21 Uhr); verschoben wird es als Ganzes. Er ist ein einzelnes Datum
   // oder ein Termin einer Serie. Geben ihn zwei Personen, behält jede ihre
-  // Kursdauer und ihren 2. Kurstag.
+  // Kursdauer und ihre weiteren Kurstage.
   const groups: Group[] = [];
   for (const staffId of new Set([...dates, ...rules, ...participants].map((row) => row.staffId))) {
     const source =
@@ -198,23 +196,17 @@ async function moveInLock(
       ? shapeOfSource(source)
       : booked
         ? shapeOfBooking(booked, startsAt)
-        : { windowMinutes: lessonType.durationMinutes, second: null };
+        : { windowMinutes: lessonType.durationMinutes, days: [] };
     const endMinutes = minutesSinceMidnight(newTime) + shape.windowMinutes;
     if (endMinutes >= 24 * 60) return { error: "Der Kurs würde über Mitternacht dauern." };
-    // Ein 2. Kurstag wandert im selben Abstand mit (VKU Montag und Mittwoch
-    // bleibt Montag und Mittwoch).
-    const secondPart = shape.second ? secondPartOf(shape.second, newDay) : null;
-    groups.push({
-      staffId,
-      endTime: toTime(endMinutes),
-      endMinutes,
-      secondPart,
-      endsAt: zurichToInstant(newDay, toTime(endMinutes)),
-      second: secondPart && {
-        startsAt: zurichToInstant(secondPart.day, secondPart.startTime),
-        endsAt: zurichToInstant(secondPart.day, secondPart.endTime),
-      },
-    });
+    // Weitere Kurstage wandern im selben Abstand mit (vier Montage bleiben
+    // vier Montage).
+    const parts = partsOf(newDay, newTime, toTime(endMinutes), shape.days);
+    // Ein alter VKU über zwei Abende darf nicht ins neue Jahr rutschen:
+    // dort würde er nicht mehr anerkannt.
+    const formatError = courseFormatError(lessonType.slug, parts);
+    if (formatError) return { error: formatError };
+    groups.push({ staffId, parts });
   }
 
   // Gibt es zur neuen Zeit schon einen Kurstermin dieses Angebots?
@@ -230,7 +222,7 @@ async function moveInLock(
         lessonTypeId,
         bufferMinutes: lessonType.bufferMinutes,
         staffId: group.staffId,
-        parts: sessionParts(newDay, newTime, group.endTime, group.secondPart),
+        parts: group.parts,
         ownSession: { day: oldDay, time: oldTime },
         ownBookingIds: participants.map((entry) => entry.id),
       },
@@ -243,7 +235,7 @@ async function moveInLock(
   for (const date of dates) {
     await tx
       .update(availabilityExceptions)
-      .set({ day: newDay, startTime: newTime, endTime: groupOf(date.staffId).endTime })
+      .set({ day: newDay, startTime: newTime, endTime: groupOf(date.staffId).parts[0].endTime })
       .where(eq(availabilityExceptions.id, date.id));
   }
   // Termin einer Serie: am alten Tag fällt er aus, am neuen steht er als
@@ -270,10 +262,8 @@ async function moveInLock(
           lessonTypeId,
           day: newDay,
           startTime: newTime,
-          endTime: groupOf(rule.staffId).endTime,
-          secondDayOffset: rule.secondDayOffset,
-          secondStartTime: rule.secondStartTime,
-          secondEndTime: rule.secondEndTime,
+          endTime: groupOf(rule.staffId).parts[0].endTime,
+          ...sessionColumns(sessionDays(rule)),
           available: true,
         })),
       );
@@ -285,15 +275,13 @@ async function moveInLock(
     const rows = await tx
       .update(bookings)
       .set({
-        startsAt: newStartsAt,
-        endsAt: group.endsAt,
-        secondStartsAt: group.second?.startsAt ?? null,
-        secondEndsAt: group.second?.endsAt ?? null,
+        ...bookingColumns(group.parts),
         purgeAfter: new Date(
-          Math.max((group.second?.endsAt ?? group.endsAt).getTime(), Date.now()) +
+          Math.max(lastEnd(group.parts).getTime(), Date.now()) +
             env.retentionDays * 24 * 60 * 60 * 1000,
         ),
         reminderSentAt: null,
+        followupRemindedDay: null,
         movedBy: "fahrschule",
         updatedAt: new Date(),
       })
@@ -325,21 +313,9 @@ async function moveInLock(
   return { lessonType, participants: moved, waiting };
 }
 
-type Part = { day: string; start: number; end: number };
-
-/** Kurstage als Minuten im jeweiligen Tag, für sessionBlocker. */
-export function sessionParts(day: string, from: string, to: string, second: SecondPart | null): Part[] {
-  return [
-    { day, start: minutesSinceMidnight(from), end: minutesSinceMidnight(to) },
-    ...(second
-      ? [{ day: second.day, start: minutesSinceMidnight(second.startTime), end: minutesSinceMidnight(second.endTime) }]
-      : []),
-  ];
-}
-
 /**
  * Steht der Kursleitung zur neuen Zeit etwas im Weg? Dieselben Hürden wie
- * beim Buchen (findSlots): eigene Termine samt Pause und 2. Kurstag,
+ * beim Buchen (findSlots): eigene Termine samt Pause und allen Kurstagen,
  * Abwesenheiten, geplante Termine anderer Kurse und andere Termine
  * desselben Kurses, die sich halb überschneiden. Vorher prüfte der Umzug
  * nur die reine Überschneidung mit Buchungen am 1. Tag — ein Kurs liess
@@ -352,8 +328,8 @@ export async function sessionBlocker(
     lessonTypeId: string;
     bufferMinutes: number;
     staffId: string;
-    /** Neue Kurstage als Minuten im jeweiligen Tag. */
-    parts: Part[];
+    /** Alle neuen Kurstage. */
+    parts: SlotPart[];
     /** Der Kurstermin selbst (beim Umzug der bisherige) ist kein Hindernis. */
     ownSession: { day: string; time: string };
     ownBookingIds: string[];
@@ -367,19 +343,15 @@ export async function sessionBlocker(
     .where(eq(staff.id, input.staffId))
     .limit(1);
   const who = person?.name ?? "Die Kursleitung";
-  const overlaps = (day: string, start: number, end: number, pause: number) =>
-    input.parts.some((part) => part.day === day && start - pause < part.end && end + pause > part.start);
+  const inTheWay = (part: SlotPart, pause: number) => partsOverlap([part], input.parts, pause * 60_000);
 
-  // Buchungen, auch mit 2. Kurstag an einem der neuen Tage.
-  const reachFrom = zurichToInstant(addDays(days[0], -SECOND_DAY_MAX_OFFSET), "00:00");
+  // Buchungen, auch solche, die Wochen vorher begonnen haben.
+  const reachFrom = zurichToInstant(addDays(days[0], -COURSE_MAX_OFFSET), "00:00");
   const reachTo = zurichToInstant(days[days.length - 1], "23:59");
   const taken = await executor
     .select({
       lessonTypeId: bookings.lessonTypeId,
-      startsAt: bookings.startsAt,
-      endsAt: bookings.endsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
+      ...bookingTimes,
       bufferMinutes: lessonTypes.bufferMinutes,
       lessonName: lessonTypes.name,
     })
@@ -399,12 +371,9 @@ export async function sessionBlocker(
     // Pause (wie in findSlots); alles andere braucht die grössere der beiden.
     const pause =
       row.lessonTypeId === input.lessonTypeId ? 0 : Math.max(input.bufferMinutes, row.bufferMinutes ?? 0);
-    const rowParts: [Date, Date][] = [[row.startsAt, row.endsAt]];
-    if (row.secondStartsAt && row.secondEndsAt) rowParts.push([row.secondStartsAt, row.secondEndsAt]);
-    for (const [from, to] of rowParts) {
-      if (overlaps(zurichDay(from), minutesSinceMidnight(zurichTime(from)), minutesSinceMidnight(zurichTime(to)), pause)) {
-        return `${who} hat zu dieser Zeit schon einen Termin (${row.lessonName ?? "Termin"}, ${zurichDay(from) === input.parts[0].day ? "" : `${formatDayShort(zurichDay(from))}, `}${zurichTime(from)} Uhr).`;
-      }
+    const hit = bookingParts(row).find((part) => inTheWay(part, pause));
+    if (hit) {
+      return `${who} hat zu dieser Zeit schon einen Termin (${row.lessonName ?? "Termin"}, ${hit.day === input.parts[0].day ? "" : `${formatDayShort(hit.day)}, `}${hit.time} Uhr).`;
     }
   }
 
@@ -425,9 +394,7 @@ export async function sessionBlocker(
         or(isNull(availabilityExceptions.lessonTypeId), eq(availabilityExceptions.lessonTypeId, input.lessonTypeId)),
       ),
     );
-  const absent = absences.find((row) =>
-    overlaps(row.day, minutesSinceMidnight(row.startTime.slice(0, 5)), minutesSinceMidnight(row.endTime.slice(0, 5)), 0),
-  );
+  const absent = absences.find((row) => inTheWay(partsOf(row.day, row.startTime, row.endTime, [])[0], 0));
   if (absent) {
     return `${who} ist ${absent.day === input.parts[0].day ? "zu dieser Zeit" : `am ${formatDayShort(absent.day)}`} als abwesend eingetragen.`;
   }
@@ -435,7 +402,7 @@ export async function sessionBlocker(
   // Geplante Kurstermine — andere Kurse samt Pause, derselbe Kurs ohne.
   const windows = await courseWindows(
     {
-      fromDay: addDays(days[0], -SECOND_DAY_MAX_OFFSET),
+      fromDay: addDays(days[0], -COURSE_MAX_OFFSET),
       untilDay: days[days.length - 1],
       staffIds: [input.staffId],
     },
@@ -445,9 +412,9 @@ export async function sessionBlocker(
     const same = window.lessonTypeId === input.lessonTypeId;
     if (same && window.day === input.ownSession.day && window.startTime === input.ownSession.time) continue;
     const pause = same ? 0 : Math.max(input.bufferMinutes, window.bufferMinutes);
-    for (const part of [{ day: window.day, startTime: window.startTime, endTime: window.endTime }, window.second]) {
-      if (part && overlaps(part.day, minutesSinceMidnight(part.startTime), minutesSinceMidnight(part.endTime), pause)) {
-        return `${who} hat zu dieser Zeit schon einen ${same ? "anderen Termin dieses Kurses" : "Kurstermin"} (${formatDayShort(part.day)}, ${part.startTime} Uhr).`;
+    for (const part of window.parts) {
+      if (inTheWay(part, pause)) {
+        return `${who} hat zu dieser Zeit schon einen ${same ? "anderen Termin dieses Kurses" : "Kurstermin"} (${formatDayShort(part.day)}, ${part.time} Uhr).`;
       }
     }
   }

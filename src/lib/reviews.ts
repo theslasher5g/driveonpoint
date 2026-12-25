@@ -3,6 +3,8 @@ import { createHmac } from "node:crypto";
 import { and, eq, inArray, isNotNull, isNull, lte, min, sql } from "drizzle-orm";
 import { sendReviewRequest } from "./booking-mail";
 import { courseSession } from "./course-cancel";
+import { bookingTimes } from "./booking";
+import { bookingParts, lastStart } from "./course-parts";
 import { db } from "./db";
 import { bookings, lessonTypes, reviewRequests } from "./db/schema";
 import { env } from "./env";
@@ -31,7 +33,8 @@ export type ReviewOutcome = {
 type Candidate = {
   id: string;
   status: string;
-  startsAt: Date;
+  /** Beginn des letzten Kurstags: mitten im Kurs wird nicht gefragt. */
+  lastStartsAt: Date;
   noShowAt: Date | null;
   reviewConsent: boolean;
   reviewRequestedAt: Date | null;
@@ -43,7 +46,8 @@ type Candidate = {
 /** Kann für diese Buchung überhaupt angefragt werden? Für die Anzeige im Kalender. */
 export function reviewAskable(entry: {
   status: string;
-  startsAt: Date;
+  /** Beginn des letzten Kurstags: mitten im Kurs wird nicht gefragt. */
+  lastStartsAt: Date;
   noShowAt: Date | null;
   reviewConsent: boolean;
   reviewRequestedAt: Date | null;
@@ -52,7 +56,7 @@ export function reviewAskable(entry: {
   return (
     !!env.googleReviewUrl &&
     entry.status === "bestaetigt" &&
-    entry.startsAt.getTime() <= Date.now() &&
+    entry.lastStartsAt.getTime() <= Date.now() &&
     !entry.noShowAt &&
     entry.reviewConsent &&
     !entry.reviewRequestedAt &&
@@ -128,11 +132,11 @@ export async function rememberReviewRequests(purgeUntil: Date): Promise<void> {
 
 async function candidates(ids: string[]): Promise<Candidate[]> {
   if (ids.length === 0) return [];
-  return db
+  const rows = await db
     .select({
       id: bookings.id,
       status: bookings.status,
-      startsAt: bookings.startsAt,
+      ...bookingTimes,
       noShowAt: bookings.noShowAt,
       reviewConsent: bookings.reviewConsent,
       reviewRequestedAt: bookings.reviewRequestedAt,
@@ -143,6 +147,7 @@ async function candidates(ids: string[]): Promise<Candidate[]> {
     .from(bookings)
     .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
     .where(inArray(bookings.id, ids));
+  return rows.map((row) => ({ ...row, lastStartsAt: lastStart(bookingParts(row)) }));
 }
 
 export async function requestReviews(bookingIds: string[]): Promise<ReviewOutcome> {
@@ -180,7 +185,7 @@ export async function requestReviews(bookingIds: string[]): Promise<ReviewOutcom
 
   for (const row of rows) {
     const email = row.customerEmail && normaliseEmail(row.customerEmail);
-    if (row.status !== "bestaetigt" || row.startsAt.getTime() > Date.now() || row.noShowAt) {
+    if (row.status !== "bestaetigt" || row.lastStartsAt.getTime() > Date.now() || row.noShowAt) {
       outcome.notEligible += 1;
       continue;
     }

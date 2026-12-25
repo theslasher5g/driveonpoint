@@ -2,14 +2,23 @@
 
 import Link from "next/link";
 import { startTransition, useActionState, useState } from "react";
-import { occurrences, ordinalLabel, SECOND_DAY_MAX_OFFSET } from "@/lib/availability-rules";
+import { occurrences, ordinalLabel } from "@/lib/availability-rules";
+import {
+  COURSE_MAX_OFFSET,
+  courseFormat,
+  courseFormatError,
+  furtherDaysOf,
+  partsOf,
+  seriesOverlap,
+  type SlotPart,
+} from "@/lib/course-parts";
 import { COURSE_SESSIONS_SHOWN } from "@/lib/course-horizon";
 import {
   addExceptionAction,
   addOfferingDateAction,
   type AvailabilityState,
 } from "@/app/team/verfuegbarkeit/actions";
-import { addDays, daysBetween, formatDate, formatDayLong, fromMinutes, minutesSinceMidnight, weekdayName, zurichWeekday } from "@/lib/time";
+import { addDays, daysBetween, formatDate, formatDayLong, formatDayShort, fromMinutes, minutesSinceMidnight, weekdayName, zurichWeekday } from "@/lib/time";
 
 const EMPTY: AvailabilityState = {};
 
@@ -26,6 +35,11 @@ function submitKeepingValues(action: (formData: FormData) => void) {
   };
 }
 const DEFAULT_START = "08:00";
+
+/** Von Hand geänderte Angaben eines weiteren Kurstags. */
+type FurtherEdit = { offset?: number; from?: string; to?: string };
+
+type Summary = { pattern: string; rest: string; problem?: boolean };
 
 type Repeat = "einmalig" | "taeglich" | "woechentlich" | "monatlich";
 
@@ -48,6 +62,7 @@ const REPEAT_OPTIONS: { value: Repeat; label: string }[] = [
 export function OfferingDateForm({
   person,
   lessonTypeId,
+  slug,
   lessonTypeName,
   durationMinutes,
   course,
@@ -55,9 +70,10 @@ export function OfferingDateForm({
 }: {
   person: string;
   lessonTypeId: string;
+  slug: string;
   lessonTypeName: string;
   durationMinutes: number;
-  /** Kurse: auf Wunsch über zwei Kurstage. */
+  /** Kurse: auf Wunsch über mehrere Kurstage. */
   course: boolean;
   today: string;
 }) {
@@ -69,14 +85,50 @@ export function OfferingDateForm({
   const [endDay, setEndDay] = useState("");
   const [from, setFrom] = useState(DEFAULT_START);
   const [to, setTo] = useState(defaultEnd);
-  const [repeat, setRepeat] = useState<Repeat>("einmalig");
+  const [chosenRepeat, setRepeat] = useState<Repeat>("einmalig");
+  // Kurse über mehrere Tage: VKU an vier Tagen, Nothelfer Freitag und
+  // Samstag. Gemerkt wird nur, was jemand von Hand geändert hat, und beim
+  // Datum der Abstand zum 1. Kurstag: verschiebt der sich, wandern die
+  // anderen mit; ändert sich die Uhrzeit, gilt sie für alle.
+  const [chosenDays, setChosenDays] = useState(1);
+  const [edits, setEdits] = useState<FurtherEdit[]>([]);
+
+  // Was die Verordnung vorschreibt, lässt sich nicht anders eintragen.
+  const format = course ? courseFormat(slug, day || today) : null;
+  const dayCount = !course ? 1 : (format?.days ?? chosenDays);
+  const endFor = (start: string, end: string) =>
+    format && start
+      ? fromMinutes(Math.min(minutesSinceMidnight(start) + format.minutes, 23 * 60 + 59))
+      : end;
+  const end = endFor(from, to);
+  const step = format || dayCount > 2 ? 7 : 1;
+  const further = Array.from({ length: dayCount - 1 }, (_, index) => {
+    const edit = edits[index] ?? {};
+    const start = edit.from ?? from;
+    return {
+      day: day ? addDays(day, edit.offset ?? step * (index + 1)) : "",
+      from: start,
+      to: endFor(start, edit.to ?? to),
+    };
+  });
+  const editDay = (index: number, change: FurtherEdit) =>
+    setEdits((current) => {
+      const next = [...current];
+      next[index] = { ...next[index], ...change };
+      return next;
+    });
+  const severalDays = dayCount > 1;
+  // Ein Kurs über mehrere Tage kann nicht jeden Tag neu beginnen.
+  const repeat = severalDays && chosenRepeat === "taeglich" ? "einmalig" : chosenRepeat;
   const repeating = repeat !== "einmalig";
-  // Kurse über zwei Tage: VKU an zwei Abenden, Nothelfer Freitag und Samstag.
-  const [twoDays, setTwoDays] = useState(false);
-  const [day2, setDay2] = useState("");
-  const [from2, setFrom2] = useState(DEFAULT_START);
-  const [to2, setTo2] = useState(defaultEnd);
-  const withSecond = course && twoDays;
+
+  const parts =
+    course && day && from && end && further.every((next) => next.from && next.to)
+      ? [
+          ...partsOf(day, from, end, []),
+          ...further.flatMap((next) => partsOf(next.day, next.from, next.to, [])),
+        ]
+      : null;
 
   // Eingetragen: leer für den nächsten Eintrag. Nach einem Fehler bleibt
   // alles stehen, damit nur die eine Angabe zu korrigieren ist.
@@ -88,10 +140,8 @@ export function OfferingDateForm({
     setFrom(DEFAULT_START);
     setTo(defaultEnd);
     setRepeat("einmalig");
-    setTwoDays(false);
-    setDay2("");
-    setFrom2(DEFAULT_START);
-    setTo2(defaultEnd);
+    setChosenDays(1);
+    setEdits([]);
   }
 
   const id = (name: string) => `${name}-${lessonTypeId}`;
@@ -109,62 +159,76 @@ export function OfferingDateForm({
         <DayField
           id={id("datum")}
           name="tag"
-          label={withSecond ? "1. Kurstag" : repeating ? "Erster Tag" : "Datum"}
+          label={severalDays ? "1. Kurstag" : repeating ? "Erster Tag" : "Datum"}
           min={today}
           value={day}
           onChange={setDay}
           required
         />
-        <TimeRange idPrefix={id("zeit")} from={from} to={to} onFrom={setFrom} onTo={setTo} />
+        <TimeRange idPrefix={id("zeit")} from={from} to={end} onFrom={setFrom} onTo={setTo} fixedEnd={!!format} />
       </div>
 
       {course && (
         <>
-          <PillGroup
-            legend="Kurstage"
-            name="kurstage"
-            options={[
-              { value: "1", label: "1 Tag" },
-              { value: "2", label: "2 Tage" },
-            ]}
-            value={twoDays ? "2" : "1"}
-            onChange={(value) => {
-              setTwoDays(value === "2");
-              // Meist dieselbe Zeit wie am ersten Tag (VKU zweimal abends).
-              setFrom2(from);
-              setTo2(to);
-            }}
+          <input
+            type="hidden"
+            name="weitereTage"
+            value={JSON.stringify(further.map((next) => ({ tag: next.day, von: next.from, bis: next.to })))}
           />
-          {withSecond && (
-            <div className="flex flex-wrap gap-x-5 gap-y-4 mt-4">
+          {format ? (
+            <p className="text-fine text-slate mt-5">
+              <strong className="font-semibold text-deep">{format.days} Kurstage</strong> zu je{" "}
+              {format.minutes / 60} Stunden inklusive Pause, höchstens {format.maxCapacity} Personen. So
+              verlangt es die Verordnung ab {formatDate(format.from)}.
+            </p>
+          ) : (
+            <PillGroup
+              legend="Kurstage"
+              name="kurstage"
+              options={[1, 2, 3, 4].map((count) => ({
+                value: String(count),
+                label: count === 1 ? "1 Tag" : `${count} Tage`,
+              }))}
+              value={String(chosenDays)}
+              onChange={(value) => {
+                setChosenDays(Number(value));
+                setEdits([]);
+              }}
+            />
+          )}
+          {further.map((next, index) => (
+            <div key={index} className="flex flex-wrap gap-x-5 gap-y-4 mt-4">
               <DayField
-                id={id("datum2")}
-                name="tag2"
-                label="2. Kurstag"
-                hint={repeating ? "Beim ersten Termin; die weiteren im selben Abstand." : undefined}
+                id={id(`datum${index + 2}`)}
+                label={`${index + 2}. Kurstag`}
+                hint={
+                  repeating && index === 0 ? "Beim ersten Kurs; die weiteren im selben Abstand." : undefined
+                }
                 min={day ? addDays(day, 1) : today}
-                max={day ? addDays(day, SECOND_DAY_MAX_OFFSET) : undefined}
-                value={day2}
-                onChange={setDay2}
+                max={day ? addDays(day, COURSE_MAX_OFFSET) : undefined}
+                value={next.day}
+                onChange={(value) => value && editDay(index, { offset: daysBetween(day, value) })}
+                disabled={!day}
                 required
               />
               <TimeRange
-                idPrefix={id("zeit2")}
-                names={["von2", "bis2"]}
-                from={from2}
-                to={to2}
-                onFrom={setFrom2}
-                onTo={setTo2}
+                idPrefix={id(`zeit${index + 2}`)}
+                names={null}
+                from={next.from}
+                to={next.to}
+                onFrom={(value) => editDay(index, { from: value })}
+                onTo={(value) => editDay(index, { to: value })}
+                fixedEnd={!!format}
               />
             </div>
-          )}
+          ))}
         </>
       )}
 
       <PillGroup
         legend="Wiederholen"
         name="wiederholung"
-        options={REPEAT_OPTIONS}
+        options={REPEAT_OPTIONS.filter((option) => !severalDays || option.value !== "taeglich")}
         value={repeat}
         onChange={(value) => setRepeat(value as Repeat)}
       />
@@ -190,9 +254,10 @@ export function OfferingDateForm({
           day,
           endDay,
           from,
-          to,
+          to: end,
           course,
-          second: withSecond ? { day: day2, from: from2, to: to2 } : null,
+          slug,
+          parts,
         })}
       />
     </form>
@@ -207,7 +272,8 @@ function summarize({
   from,
   to,
   course = false,
-  second = null,
+  slug = "",
+  parts = null,
 }: {
   repeat: Repeat;
   day: string;
@@ -215,12 +281,20 @@ function summarize({
   from: string;
   to: string;
   course?: boolean;
-  /** 2. Kurstag, wie im Formular gewählt. */
-  second?: { day: string; from: string; to: string } | null;
-}): { pattern: string; rest: string } | null {
+  slug?: string;
+  /** Kurse: alle Kurstage, wie im Formular gewählt. */
+  parts?: SlotPart[] | null;
+}): Summary | null {
   if (!day) return null;
-  if (second && !second.day) return { pattern: "", rest: "Noch den 2. Kurstag wählen." };
-  const sentence = plainSummary(repeat, day, endDay, from, to, second);
+  if (course && !parts) return { pattern: "", rest: "Noch jeden Kurstag mit Uhrzeit angeben." };
+  // Was nicht geht, gleich beim Ausfüllen sagen statt erst nach dem Absenden.
+  const further = parts ? furtherDaysOf(parts) : [];
+  const problem =
+    parts &&
+    (courseFormatError(slug, parts) ??
+      (repeat === "einmalig" ? null : seriesOverlap(repeat, day, from, to, further)));
+  if (problem) return { pattern: "", rest: problem, problem: true };
+  const sentence = plainSummary(repeat, day, endDay, from, to, parts);
   if (!course || repeat === "einmalig") return sentence;
   // Kursserie: mit Ende sagen, wie viele Kurstermine es werden; ohne Ende,
   // dass beim Buchen jeweils nur die nächsten erscheinen.
@@ -243,17 +317,17 @@ function plainSummary(
   endDay: string | undefined,
   from: string,
   to: string,
-  second: { day: string; from: string; to: string } | null,
-): { pattern: string; rest: string } {
+  parts: SlotPart[] | null,
+): Summary {
   // Wortverbinder um den Strich: "08:00–13:00 Uhr" bricht nicht mittendrin um.
   const span = (a: string, b: string) => `${a}\u2060–\u2060${b}\u00a0Uhr`;
   let time = span(from, to);
-  if (second) {
-    const offset = daysBetween(day, second.day);
+  for (const part of parts?.slice(1) ?? []) {
+    const offset = daysBetween(day, part.day);
     time +=
       repeat === "einmalig"
-        ? `, und ${formatDayLong(second.day)}, ${span(second.from, second.to)}`
-        : `, und jeweils ${offset === 1 ? "am Tag darauf" : `${offset} Tage später`} (${weekdayName(zurichWeekday(second.day))}), ${span(second.from, second.to)}`;
+        ? `, und ${formatDayShort(part.day)}, ${span(part.time, part.endTime)}`
+        : `, und ${offset === 1 ? "am Tag darauf" : `${offset} Tage später`}, ${span(part.time, part.endTime)}`;
   }
   const until = endDay && endDay >= day ? ` bis ${formatDate(endDay)}` : "";
   switch (repeat) {
@@ -322,9 +396,11 @@ function DayField({
   value,
   onChange,
   required,
+  disabled,
 }: {
   id: string;
-  name: string;
+  /** Fehlt bei weiteren Kurstagen: die gehen als ein Feld mit. */
+  name?: string;
   label: string;
   hint?: string;
   min?: string;
@@ -332,6 +408,7 @@ function DayField({
   value: string;
   onChange: (value: string) => void;
   required?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <div className="w-[11.5rem] max-w-full">
@@ -349,6 +426,7 @@ function DayField({
         className="field nums py-2"
         aria-describedby={hint ? `${id}-hinweis` : undefined}
         required={required}
+        disabled={disabled}
       />
       {hint && (
         <p id={`${id}-hinweis`} className="field-hint">
@@ -364,13 +442,15 @@ function FormFooter({
   summary,
   pending,
 }: {
-  summary: { pattern: string; rest: string } | null;
+  summary: Summary | null;
   pending: boolean;
 }) {
   return (
     <div className="mt-5 pt-4 border-t border-deep/12 flex flex-wrap items-center gap-x-4 gap-y-3">
       <p className="text-fine flex-1 min-w-[12rem]" aria-live="polite">
-        {summary ? (
+        {summary?.problem ? (
+          <span className="font-semibold text-danger">{summary.rest}</span>
+        ) : summary ? (
           <>
             <strong className="font-semibold">{summary.pattern}</strong>
             {summary.rest}
@@ -500,15 +580,19 @@ function TimeRange({
   onTo,
   defaultFrom,
   defaultTo,
+  fixedEnd = false,
 }: {
   idPrefix: string;
-  names?: [string, string];
+  /** Feldnamen; null: die Werte gehen in einem anderen Feld mit. */
+  names?: [string, string] | null;
   from?: string;
   to?: string;
   onFrom?: (value: string) => void;
   onTo?: (value: string) => void;
   defaultFrom?: string;
   defaultTo?: string;
+  /** Vorgeschriebene Dauer: das Ende ergibt sich aus dem Beginn. */
+  fixedEnd?: boolean;
 }) {
   const controlled = (value: string | undefined, onChange?: (value: string) => void, fallback?: string) =>
     onChange
@@ -524,7 +608,7 @@ function TimeRange({
         </label>
         <input
           id={`${idPrefix}-von`}
-          name={names[0]}
+          name={names?.[0]}
           type="time"
           step={900}
           {...controlled(from, onFrom, defaultFrom)}
@@ -539,11 +623,12 @@ function TimeRange({
         </label>
         <input
           id={`${idPrefix}-bis`}
-          name={names[1]}
+          name={names?.[1]}
           type="time"
           step={900}
           {...controlled(to, onTo, defaultTo)}
-          className="field nums py-2 px-3 flex-1 min-w-0"
+          readOnly={fixedEnd}
+          className={`field nums py-2 px-3 flex-1 min-w-0 ${fixedEnd ? "bg-concrete text-slate" : ""}`}
           required
         />
       </div>
@@ -612,7 +697,8 @@ function AbsenceConflicts({ conflicts }: { conflicts: NonNullable<AvailabilitySt
             {conflict.customerName
               ? ` · ${conflict.customerName}`
               : ` · ${conflict.participants} ${conflict.participants === 1 ? "Anmeldung" : "Anmeldungen"}`}
-            {conflict.secondDayOnly && " (2. Kurstag)"}
+            {conflict.courseDays.length > 0 &&
+              ` (betroffen: ${conflict.courseDays.map((number) => `${number}.`).join(", ")} Kurstag)`}
             {conflict.pending && " (noch nicht bestätigt)"}
           </li>
         ))}

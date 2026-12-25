@@ -17,6 +17,8 @@
  * ACHTUNG: schreibt in die Datenbank unter DATABASE_URL und räumt am Ende
  * auf. Nur gegen eine Entwicklungsdatenbank laufen lassen.
  */
+import { bookingParts, singlePart } from "@/lib/course-parts";
+import { TESTKURS, testkursAnlegen, testkursLoeschen } from "../testkurs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { and, eq, inArray, like, ne } from "drizzle-orm";
 
@@ -209,9 +211,7 @@ async function occupying(): Promise<Row[]> {
 }
 
 function parts(row: Row): [number, number][] {
-  const list: [number, number][] = [[row.startsAt.getTime(), row.endsAt.getTime()]];
-  if (row.secondStartsAt && row.secondEndsAt) list.push([row.secondStartsAt.getTime(), row.secondEndsAt.getTime()]);
-  return list;
+  return bookingParts(row).map((part) => [part.startsAt.getTime(), part.endsAt.getTime()]);
 }
 
 /** Niemand doppelt belegt (mit Pause), kein Kurs überbucht. */
@@ -279,12 +279,12 @@ async function insideWorkingHours(row: Row): Promise<boolean> {
     (e) => !e.available && minutesSinceMidnight(e.startTime) < end && minutesSinceMidnight(e.endTime) > start,
   );
   // Andere Kurse dieser Person samt Pause.
-  const courses = await courseWindows({ fromDay: addDays(day, -14), untilDay: day, staffIds: [row.staffId], excludeLessonTypeId: row.lessonTypeId });
+  const courses = await courseWindows({ fromDay: addDays(day, -35), untilDay: day, staffIds: [row.staffId], excludeLessonTypeId: row.lessonTypeId });
   const inCourse = courses.some((course) =>
-    [{ day: course.day, startTime: course.startTime, endTime: course.endTime }, course.second].some((part) => {
-      if (!part || part.day !== day) return false;
+    course.parts.some((part) => {
+      if (part.day !== day) return false;
       const pause = Math.max(course.bufferMinutes, row.buffer ?? 0);
-      return minutesSinceMidnight(part.startTime) - pause < end && minutesSinceMidnight(part.endTime) + pause > start;
+      return minutesSinceMidnight(part.time) - pause < end && minutesSinceMidnight(part.endTime) + pause > start;
     }),
   );
   return inBlock && !absent && !inCourse;
@@ -302,6 +302,7 @@ async function cleanup() {
     await db.delete(staffLessonTypes).where(inArray(staffLessonTypes.staffId, ids));
     await db.delete(staff).where(inArray(staff.id, ids));
   }
+  await testkursLoeschen();
   await db.delete(rateLimitHits);
   await db.delete(ipBlocks);
 }
@@ -318,7 +319,7 @@ async function main() {
 
   const fahrstunde = (await lessonTypeBySlug("fahrstunde"))!;
   const schnupper = (await lessonTypeBySlug("schnupperstunde"))!;
-  const vku = (await lessonTypeBySlug("vku"))!;
+  const vku = await testkursAnlegen();
   const nothilfe = (await lessonTypeBySlug("nothilfekurs"))!;
 
   const makeStaff = async (key: string, role: "admin" | "manager" | "bearbeiter" = "bearbeiter") => {
@@ -409,8 +410,7 @@ async function main() {
           lessonType: vku,
           staffId: session.staffIds[0],
           startsAt: session.startsAt,
-          endsAt: session.endsAt,
-          second: session.second,
+          parts: session.parts,
           customerName: customer.name,
           customerEmail: customer.email,
           customerPhone: customer.telefon,
@@ -592,7 +592,7 @@ async function main() {
     console.log(`  ..    Mehrfachbuchung verteilt auf ${staffUsed.size} Person(en)`);
     // Kurs über Mehrfachformular: abgewiesen.
     const vkuSlot = (await findSlots({ lessonType: vku, fromDay: today, days: 40 }))[0];
-    const viaMulti = await run(() => buchen.createMultiBookingAction({}, form({ angebot: "vku", termin: [`${vkuSlot.day}T${vkuSlot.time}`], name: customer.name, email: customer.email, telefon: customer.telefon, agb: "ja", captcha: "x" })));
+    const viaMulti = await run(() => buchen.createMultiBookingAction({}, form({ angebot: TESTKURS, termin: [`${vkuSlot.day}T${vkuSlot.time}`], name: customer.name, email: customer.email, telefon: customer.telefon, agb: "ja", captcha: "x" })));
     check("Mehrfachformular nimmt keine Kurse an", !viaMulti.redirect);
   }
 
@@ -605,7 +605,7 @@ async function main() {
       ["fahrstunde", addDays(today, 40), "09:00", "jenseits des Horizonts"],
       ["fahrstunde", doctorDay, "10:00", "während Annas Arzttermin (nur Anna frei?)"],
       ["fahrstunde", addDays(today, 3), "08:10", "krumme Zeit, nicht im Raster"],
-      ["vku", firstMonday, "17:00", "VKU zu erfundener Zeit"],
+      [TESTKURS, firstMonday, "17:00", "VKU zu erfundener Zeit"],
       ["gibtsnicht", addDays(today, 3), "09:00", "unbekanntes Angebot"],
     ] as const;
     for (const [slug, day, time, label] of absurd) {
@@ -636,17 +636,17 @@ async function main() {
     const session = (await findSlots({ lessonType: vku, fromDay: vkuDay, days: 1 }))[0];
     const participants: { email: string; cancelToken: string; id: string }[] = [];
     for (let i = 0; i < vku.capacity; i += 1) {
-      const { customer } = await bookOnline("vku", session.day, session.time);
+      const { customer } = await bookOnline(TESTKURS, session.day, session.time);
       const [row] = await pendingFor(customer.email);
       if (!row) continue;
       await confirm(row.confirmToken!);
       participants.push({ email: customer.email, cancelToken: row.cancelToken, id: row.id });
     }
     check("VKU voll gebucht", participants.length === vku.capacity, participants.length);
-    const extra = await bookOnline("vku", session.day, session.time);
+    const extra = await bookOnline(TESTKURS, session.day, session.time);
     check("13. Anmeldung wird abgewiesen", !extra.outcome.redirect);
     g.__simIp = "10.249.1.1";
-    const wait = await run(() => warteliste.joinWaitlistAction({}, form({ angebot: "vku", tag: session.day, zeit: session.time, name: `${MARK} Wartend`, email: "sim-wait@example.invalid", telefon: "079 111 11 11", captcha: "x" })));
+    const wait = await run(() => warteliste.joinWaitlistAction({}, form({ angebot: TESTKURS, tag: session.day, zeit: session.time, name: `${MARK} Wartend`, email: "sim-wait@example.invalid", telefon: "079 111 11 11", captcha: "x" })));
     check("Eintrag auf Warteliste", (wait.result as { ok?: boolean })?.ok === true, wait);
     const beforeMails = mails.length;
     await cancelByCustomer(participants[0].cancelToken);
@@ -683,12 +683,12 @@ async function main() {
     await exception({ staffId: C.id, lessonTypeId: vku.id, day: wed, startTime: "16:00", endTime: "19:00", available: true });
     const monSlot = (await findSlots({ lessonType: vku, fromDay: mon, days: 1 }))[0];
     if (monSlot) {
-      const { outcome } = await bookOnline("vku", monSlot.day, monSlot.time);
+      const { outcome } = await bookOnline(TESTKURS, monSlot.day, monSlot.time);
       check("Montags-VKU gebucht", !!outcome.redirect, outcome);
     }
     const wedSlots = await findSlots({ lessonType: vku, fromDay: wed, days: 1 });
     if (wedSlots.length > 0) {
-      const { outcome } = await bookOnline("vku", wed, wedSlots[0].time);
+      const { outcome } = await bookOnline(TESTKURS, wed, wedSlots[0].time);
       check("Mittwochs-VKU (gleiche Zeit wie 2. Tag vom Montag): angeboten ⇒ auch buchbar", !!outcome.redirect, outcome);
     } else {
       console.log("  ..    Mittwochs-VKU wird nicht angeboten (Kollision mit 2. Kurstag erkannt)");
@@ -760,7 +760,7 @@ async function main() {
   {
     const base = addDays(firstMonday, 7 * 6);
     const session = (await findSlots({ lessonType: vku, fromDay: base, days: 1 }))[0];
-    const { customer } = await bookOnline("vku", session.day, session.time);
+    const { customer } = await bookOnline(TESTKURS, session.day, session.time);
     const [participant] = await pendingFor(customer.email);
     await confirm(participant.confirmToken!);
     const tryMove = async (day: string, time: string) =>
@@ -840,15 +840,15 @@ async function main() {
     const vkuDay = addDays(firstMonday, 7 * 8);
     const session = (await findSlots({ lessonType: vku, fromDay: vkuDay, days: 1 }))[0];
     for (let i = 0; i < 2; i += 1) {
-      const booked = await bookOnline("vku", session.day, session.time);
+      const booked = await bookOnline(TESTKURS, session.day, session.time);
       const [p] = await pendingFor(booked.customer.email);
       await confirm(p.confirmToken!);
     }
-    const secondDay = session.second!.day;
+    const secondDay = session.parts[1].day;
     const course = (await absence(C.id, secondDay, "15:00", "22:00")).result as State;
     check(
       "Abwesenheit am 2. Kurstag: Kurs einmal gelistet, 2 Anmeldungen, als 2. Kurstag markiert",
-      course?.conflicts?.length === 1 && course.conflicts[0].participants === 2 && course.conflicts[0].secondDayOnly,
+      course?.conflicts?.length === 1 && course.conflicts[0].participants === 2 && course.conflicts[0].courseDays.join() === "2",
       course?.conflicts,
     );
     const onlyDriving = (await absence(C.id, secondDay, "15:00", "22:00", { lessonTypeId: fahrstunde.id })).result as State;
@@ -880,7 +880,7 @@ async function main() {
         lessonType: vku,
         staffId,
         startsAt,
-        endsAt,
+        parts: [singlePart(startsAt, endsAt)],
         customerName: person.name,
         customerEmail: person.email,
         customerPhone: person.telefon,
@@ -1030,7 +1030,7 @@ async function main() {
       const mixed = (await findSlots({ lessonType: vku, fromDay: next, days: 1 })).filter((slot) => slot.time === "18:00");
       check(
         "verschiedenes Ende und 2. Kurstag: nicht zusammengelegt",
-        mixed.length === 1 && mixed[0].staffIds.join() === E.id && zurichTime(mixed[0].endsAt) === "21:00" && !mixed[0].second && mixed[0].seatsLeft === vku.capacity,
+        mixed.length === 1 && mixed[0].staffIds.join() === E.id && zurichTime(mixed[0].endsAt) === "21:00" && mixed[0].parts.length === 1 && mixed[0].seatsLeft === vku.capacity,
         mixed,
       );
     }
@@ -1112,7 +1112,7 @@ async function main() {
       const day = week(12);
       await courseDate(D.id, day, "18:00", "21:00");
       const entry = await wait(zurichToInstant(day, "18:00"), { phone: "+41 079 555 00 99" });
-      const res = await run(() => erfassen.createManualBookingAction({}, form({ angebot: "vku", person: D.id, tag: day, zeit: "18:00", name: `${MARK} Anruf`, telefon: "079 555 00 99" })));
+      const res = await run(() => erfassen.createManualBookingAction({}, form({ angebot: TESTKURS, person: D.id, tag: day, zeit: "18:00", name: `${MARK} Anruf`, telefon: "079 555 00 99" })));
       const left = await db.select().from(waitlistEntries).where(eq(waitlistEntries.id, entry.id));
       check("von Hand im Kurs eingetragen: nicht mehr auf der Warteliste", !!res.redirect && left.length === 0, res);
 

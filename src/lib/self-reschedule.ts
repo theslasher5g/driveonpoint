@@ -1,6 +1,6 @@
 import "server-only";
 import { and, eq, gt } from "drizzle-orm";
-import { findSlots, horizonDays } from "./booking";
+import { bookingTimes, findSlots, horizonDays } from "./booking";
 import { db } from "./db";
 import { bookings, lessonTypes, staff } from "./db/schema";
 import { todayInZurich } from "./time";
@@ -21,9 +21,7 @@ export async function bookingForToken(token: string) {
       id: bookings.id,
       reference: bookings.reference,
       status: bookings.status,
-      startsAt: bookings.startsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
+      ...bookingTimes,
       staffId: bookings.staffId,
       lessonTypeId: bookings.lessonTypeId,
       customerName: bookings.customerName,

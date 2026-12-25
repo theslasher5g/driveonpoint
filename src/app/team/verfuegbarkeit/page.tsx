@@ -19,9 +19,8 @@ import {
   describeRule,
   describeRuleRange,
   nextOccurrences,
-  secondPartOf,
-  type SecondPart,
 } from "@/lib/availability-rules";
+import { courseFormatError, sessionDays, sessionParts, type SlotPart } from "@/lib/course-parts";
 import { DeleteRuleButton, DeleteExceptionButton } from "@/components/availability-delete";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +42,8 @@ function DateRow({
   day,
   startTime,
   endTime,
-  second,
+  further,
+  problem,
   signups,
 }: {
   id: string;
@@ -51,7 +51,10 @@ function DateRow({
   day: string;
   startTime: string;
   endTime: string;
-  second: SecondPart | null;
+  /** 2., 3. und 4. Kurstag. */
+  further: SlotPart[];
+  /** Warum sich der Kurs nicht buchen lässt, falls die Kursform nicht (mehr) gilt. */
+  problem: string | null;
   signups: number;
 }) {
   return (
@@ -60,11 +63,12 @@ function DateRow({
       <span className="nums text-slate whitespace-nowrap">
         {startTime.slice(0, 5)} – {endTime.slice(0, 5)}
       </span>
-      {second && (
-        <span className="basis-full text-fine text-slate">
-          und {formatDayLong(second.day)}, <span className="nums">{second.startTime} – {second.endTime}</span>
+      {further.map((part) => (
+        <span key={part.day} className="basis-full text-fine text-slate">
+          und {formatDayLong(part.day)}, <span className="nums">{part.time} – {part.endTime}</span>
         </span>
-      )}
+      ))}
+      {problem && <span className="basis-full text-fine font-semibold text-danger">Nicht buchbar. {problem}</span>}
       {signups > 0 ? (
         <>
           <span className="text-fine text-slate">{signups} angemeldet</span>
@@ -130,6 +134,7 @@ export default async function VerfuegbarkeitPage({
         secondDayOffset: availabilityRules.secondDayOffset,
         secondStartTime: availabilityRules.secondStartTime,
         secondEndTime: availabilityRules.secondEndTime,
+        furtherDays: availabilityRules.furtherDays,
         validFrom: availabilityRules.validFrom,
         validUntil: availabilityRules.validUntil,
       })
@@ -152,6 +157,7 @@ export default async function VerfuegbarkeitPage({
         secondDayOffset: availabilityExceptions.secondDayOffset,
         secondStartTime: availabilityExceptions.secondStartTime,
         secondEndTime: availabilityExceptions.secondEndTime,
+        furtherDays: availabilityExceptions.furtherDays,
         available: availabilityExceptions.available,
         cancelledSession: availabilityExceptions.cancelledSession,
         note: availabilityExceptions.note,
@@ -297,7 +303,8 @@ export default async function VerfuegbarkeitPage({
                   day={entry.day}
                   startTime={entry.startTime}
                   endTime={entry.endTime}
-                  second={secondPartOf(entry, entry.day)}
+                  further={sessionParts(entry, entry.day).slice(1)}
+                  problem={isCourse ? courseFormatError(offering.slug, sessionParts(entry, entry.day)) : null}
                   signups={isCourse ? signupsFor(offering.id, entry.day, entry.startTime) : 0}
                 />
               );
@@ -325,6 +332,13 @@ export default async function VerfuegbarkeitPage({
                             const next = nextOccurrences(rule, today, DATES_SHOWN + skipped.size)
                               .filter((day) => !skipped.has(`${day}|${rule.startTime.slice(0, 5)}`))
                               .slice(0, DATES_SHOWN);
+                            const further = sessionDays(rule);
+                            // Ab wann eine alte Kursform nicht mehr angeboten wird.
+                            const invalid = isCourse
+                              ? nextOccurrences(rule, today, 60)
+                                  .map((day) => ({ day, error: courseFormatError(offering.slug, sessionParts(rule, day)) }))
+                                  .find((entry) => entry.error)
+                              : undefined;
                             return (
                               <li key={rule.id} className="border-b border-deep/10 last:border-0 px-4 py-3">
                                 <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -334,16 +348,18 @@ export default async function VerfuegbarkeitPage({
                                   </span>
                                   <DeleteRuleButton id={rule.id} person={targetId} />
                                 </div>
-                                {rule.secondDayOffset && rule.secondStartTime && rule.secondEndTime && (
-                                  <p className="text-fine text-slate mt-0.5">
-                                    und jeweils{" "}
-                                    {rule.secondDayOffset === 1
-                                      ? "am Tag darauf"
-                                      : `${rule.secondDayOffset} Tage später`}
-                                    ,{" "}
+                                {further.map((next) => (
+                                  <p key={next.offset} className="text-fine text-slate mt-0.5">
+                                    und {next.offset === 1 ? "am Tag darauf" : `${next.offset} Tage später`},{" "}
                                     <span className="nums">
-                                      {rule.secondStartTime.slice(0, 5)} – {rule.secondEndTime.slice(0, 5)}
+                                      {next.start} – {next.end}
                                     </span>
+                                  </p>
+                                ))}
+                                {invalid && (
+                                  <p className="text-fine font-semibold text-danger mt-1">
+                                    Ab {formatDayLong(invalid.day)} nicht mehr buchbar. {invalid.error} Bestehende
+                                    Anmeldungen bleiben. Trage neue Kurstermine ein und entferne diese Serie.
                                   </p>
                                 )}
                                 {range && <p className="text-fine text-slate mt-0.5">{range}</p>}
@@ -401,6 +417,7 @@ export default async function VerfuegbarkeitPage({
                         today={today}
                         person={targetId}
                         lessonTypeId={offering.id}
+                        slug={offering.slug}
                         lessonTypeName={offering.name}
                         durationMinutes={offering.durationMinutes}
                       />

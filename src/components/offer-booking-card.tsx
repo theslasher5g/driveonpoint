@@ -90,16 +90,14 @@ export async function OfferBookingCard({ slug }: { slug: string }) {
               </span>
               {isCourse && `, noch ${slot.seatsLeft} ${slot.seatsLeft === 1 ? "Platz" : "Plätze"} frei`}
             </p>
-            {slot.second && (
-              <p className="text-fine text-slate mt-0.5">
-                und{" "}
-                <span className="font-semibold text-deep">
-                  {formatDayLong(slot.second.day)},{" "}
-                  <span className="tabular-nums">
-                    {slot.second.time}–{slot.second.endTime} Uhr
-                  </span>
-                </span>
-              </p>
+            {slot.parts.length > 1 && (
+              <ul className="nums text-fine text-slate mt-0.5">
+                {slot.parts.slice(1).map((part) => (
+                  <li key={part.day}>
+                    und {formatDayLong(part.day)}, {part.time}–{part.endTime} Uhr
+                  </li>
+                ))}
+              </ul>
             )}
             <Link href={slotHref} className="btn btn-primary w-full mt-5">
               Diesen Termin buchen
@@ -119,9 +117,7 @@ export async function OfferBookingCard({ slug }: { slug: string }) {
             </p>
             <p className="text-fine text-slate mt-0.5">
               <span className="tabular-nums font-semibold text-deep">{fullSession.time} Uhr</span>
-              {fullSession.second &&
-                ` und ${formatDayLong(fullSession.second.day)}, ${fullSession.second.startTime} Uhr`}
-              . Sagt jemand ab, bekommst du eine Mail.
+              {fullSession.parts.length > 1 && `, ${fullSession.parts.length} Kurstage`}. Sagt jemand ab, bekommst du eine Mail.
             </p>
             <Link
               href={`/buchen/warteliste?angebot=${lessonType.slug}&tag=${fullSession.day}&zeit=${fullSession.time}`}

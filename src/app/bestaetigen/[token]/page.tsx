@@ -1,9 +1,10 @@
+import { bookingParts } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
 import { SubmitButton } from "@/components/submit-button";
 import { TokenPageError } from "@/components/token-page-error";
-import { CONFIRM_WINDOW_MINUTES } from "@/lib/booking";
+import { bookingTimes, CONFIRM_WINDOW_MINUTES } from "@/lib/booking";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { isLinkToken } from "@/lib/form-input";
@@ -42,8 +43,7 @@ export default async function BestaetigenPage({
       ? await db
           .select({
             reference: bookings.reference,
-            startsAt: bookings.startsAt,
-            secondStartsAt: bookings.secondStartsAt,
+            ...bookingTimes,
             status: bookings.status,
             confirmExpiresAt: bookings.confirmExpiresAt,
             lessonName: lessonTypes.name,
@@ -151,11 +151,10 @@ export default async function BestaetigenPage({
   );
 }
 
-/** "Montag, …, 18:00 Uhr", bei Kursen über zwei Tage mit dem 2. Kurstag. */
-function whenText(row: { startsAt: Date; secondStartsAt: Date | null }): string {
-  return [row.startsAt, row.secondStartsAt]
-    .filter((date): date is Date => date !== null)
-    .map((date) => `${formatDayLong(zurichDay(date))}, ${zurichTime(date)} Uhr`)
+/** "Montag, …, 18:00 Uhr", bei Kursen über mehrere Tage alle nacheinander. */
+function whenText(row: Parameters<typeof bookingParts>[0]): string {
+  return bookingParts(row)
+    .map((part) => `${formatDayLong(part.day)}, ${part.time} Uhr`)
     .join(" und ");
 }
 

@@ -1,3 +1,6 @@
+import { CourseDays } from "@/components/course-days";
+import { bookingParts } from "@/lib/course-parts";
+import { bookingTimes } from "@/lib/booking";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
@@ -24,8 +27,7 @@ export default async function KursVerschiebenPage({ searchParams }: { searchPara
     ? await db
         .select({
           lessonTypeId: bookings.lessonTypeId,
-          startsAt: bookings.startsAt,
-          secondStartsAt: bookings.secondStartsAt,
+          ...bookingTimes,
         })
         .from(bookings)
         .where(eq(bookings.id, id))
@@ -61,15 +63,13 @@ export default async function KursVerschiebenPage({ searchParams }: { searchPara
 
         <div className="surface bg-paper p-5 md:p-6 mt-6">
           <p className="font-bold text-lg">{lessonType.name}</p>
-          <p className="nums text-slate">
-            Bisher: {formatDayLong(day)}, {time} Uhr
-            {entry.secondStartsAt &&
-              ` und ${formatDayLong(zurichDay(entry.secondStartsAt))}, ${zurichTime(entry.secondStartsAt)} Uhr`}
-          </p>
-          {shape.second?.secondDayOffset && (
+          <p className="text-slate">Bisher:</p>
+          <CourseDays parts={bookingParts(entry)} />
+          {shape.days.length > 0 && (
             <p className="text-fine text-slate mt-1">
-              Der 2. Kurstag wandert im selben Abstand mit ({shape.second.secondDayOffset}{" "}
-              {shape.second.secondDayOffset === 1 ? "Tag" : "Tage"} später).
+              Die weiteren Kurstage wandern im selben Abstand mit (
+              {shape.days.map((next) => next.offset).join(", ")}{" "}
+              {shape.days.length === 1 && shape.days[0].offset === 1 ? "Tag" : "Tage"} später).
             </p>
           )}
           <p className="mt-3">

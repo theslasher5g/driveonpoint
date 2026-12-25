@@ -15,14 +15,22 @@ import {
   type PricePackage,
   type Promotion,
 } from "./db/schema";
-import {
-  ruleAppliesOn,
-  SECOND_DAY_MAX_OFFSET,
-  secondPartOf,
-  type SecondPart,
-} from "./availability-rules";
+import { ruleAppliesOn } from "./availability-rules";
 import { courseWindows } from "./course-dates";
 import { COURSE_HORIZON_DAYS } from "./course-horizon";
+import {
+  bookingColumns,
+  bookingParts,
+  COURSE_MAX_OFFSET,
+  courseFormatError,
+  lastEnd,
+  partsOverlap,
+  sameParts,
+  sessionParts,
+  singlePart,
+  type CourseDay,
+  type SlotPart,
+} from "./course-parts";
 import { subtract, type Interval } from "./intervals";
 import { lockStaff, type Executor, type Tx } from "./staff-lock";
 import {
@@ -69,6 +77,28 @@ export function occupiesTime(now: Date = new Date()) {
   );
 }
 
+/** Alles, was es für die Kurstage einer Buchung braucht (bookingParts). */
+export const bookingTimes = {
+  startsAt: bookings.startsAt,
+  endsAt: bookings.endsAt,
+  secondStartsAt: bookings.secondStartsAt,
+  secondEndsAt: bookings.secondEndsAt,
+  furtherDays: bookings.furtherDays,
+};
+
+/**
+ * Termine, die einen Zeitraum berühren können: was darin beginnt, dazu Kurse,
+ * die bis zu fünf Wochen vorher begonnen haben. Ob wirklich ein Kurstag
+ * hineinfällt, zeigt erst expandByDay.
+ */
+export function mayFallBetween(from: Date, to: Date) {
+  const reach = new Date(from.getTime() - (COURSE_MAX_OFFSET + 1) * 24 * 60 * 60 * 1000);
+  return and(
+    lte(bookings.startsAt, to),
+    or(gte(bookings.startsAt, from), and(isNotNull(bookings.secondStartsAt), gte(bookings.startsAt, reach))),
+  );
+}
+
 /** Nur verbindliche Termine — für Übersichten, Feeds und die Buchhaltung. */
 export function isConfirmed() {
   return and(ne(bookings.status, "abgesagt"), ne(bookings.status, "angefragt"));
@@ -111,11 +141,9 @@ export type Slot = {
   /** Wer diesen Termin übernehmen kann. Mehrere bedeutet: freie Wahl. */
   staffIds: string[];
   seatsLeft: number;
-  /** 2. Kurstag bei Kursen über zwei Tage. */
-  second: SlotPart | null;
+  /** Alle Tage des Termins; mehr als einer nur bei Kursen (course-parts.ts). */
+  parts: SlotPart[];
 };
-
-export type SlotPart = { day: string; time: string; endTime: string; startsAt: Date; endsAt: Date };
 
 export async function listLessonTypes(): Promise<LessonType[]> {
   return db
@@ -234,7 +262,7 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
   // Kurse sind bis ein Jahr voraus buchbar (course-horizon.ts).
   const days = Math.min(options.days ?? 21, COURSE_HORIZON_DAYS);
   const untilDay = addDays(fromDay, days);
-  const reachDay = addDays(untilDay, SECOND_DAY_MAX_OFFSET);
+  const reachDay = addDays(untilDay, COURSE_MAX_OFFSET);
 
   const eligible = await executor
     .select({ id: staff.id })
@@ -274,17 +302,14 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
             eq(availabilityExceptions.lessonTypeId, lessonType.id),
           ),
           gte(availabilityExceptions.day, fromDay),
-          // Bis zum spätesten 2. Kurstag: auch dort darf nichts im Weg sein.
+          // Bis zum spätesten letzten Kurstag: auch dort darf nichts im Weg sein.
           lte(availabilityExceptions.day, reachDay),
         ),
       ),
     executor
       .select({
         staffId: bookings.staffId,
-        startsAt: bookings.startsAt,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
         lessonTypeId: bookings.lessonTypeId,
         // Die Pause gehört zum bereits gebuchten Termin, nicht zum gesuchten:
         // nach einer Fahrstunde braucht es die Fahrzeit zum Kursraum auch
@@ -297,8 +322,8 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
         and(
           inArray(bookings.staffId, staffIds),
           occupiesTime(),
-          // Auch Kurse, die vorher beginnen und deren 2. Tag hier liegt.
-          gte(bookings.startsAt, zurichToInstant(addDays(fromDay, -SECOND_DAY_MAX_OFFSET), "00:00")),
+          // Auch Kurse, die vorher beginnen und hier noch einen Kurstag haben.
+          gte(bookings.startsAt, zurichToInstant(addDays(fromDay, -COURSE_MAX_OFFSET), "00:00")),
           lte(bookings.startsAt, zurichToInstant(reachDay, "23:59")),
           options.excludeBookingId ? ne(bookings.id, options.excludeBookingId) : undefined,
         ),
@@ -309,7 +334,7 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
     // Kurstermin verschwand danach stillschweigend aus der Buchung.
     courseWindows(
       {
-        fromDay: addDays(fromDay, -SECOND_DAY_MAX_OFFSET),
+        fromDay: addDays(fromDay, -COURSE_MAX_OFFSET),
         untilDay: reachDay,
         excludeLessonTypeId: lessonType.id,
         staffIds,
@@ -351,7 +376,7 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
 
   /**
    * Alles, was die Person an einem Tag schon belegt: Abwesenheiten,
-   * Buchungen (auch 2. Kurstage) samt Pause und geplante Kurstermine anderer
+   * Buchungen (alle Kurstage) samt Pause und geplante Kurstermine anderer
    * Kurse. Für Kurse ohne die Mitanmeldungen zum selben Kurs — die teilen
    * sich den Termin und zählen in pushSlot als Plätze.
    */
@@ -379,13 +404,10 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
     for (const course of otherCourseDates) {
       if (course.staffId !== id) continue;
       const pause = Math.max(lessonType.bufferMinutes, course.bufferMinutes);
-      for (const part of [
-        { day: course.day, startTime: course.startTime, endTime: course.endTime },
-        course.second,
-      ]) {
-        if (!part || part.day !== day) continue;
+      for (const part of course.parts) {
+        if (part.day !== day) continue;
         cuts.push({
-          start: minutesSinceMidnight(part.startTime) - pause,
+          start: minutesSinceMidnight(part.time) - pause,
           end: minutesSinceMidnight(part.endTime) + pause,
         });
       }
@@ -409,53 +431,46 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
     const weekday = zurichWeekday(day);
 
     // Kurse: jeder Kurstermin ist ein fester Block, eingetragen als Datum
-    // oder Serie, auf Wunsch mit 2. Kurstag. Er beginnt, wann er
+    // oder Serie, auf Wunsch über mehrere Tage. Er beginnt, wann er
     // eingetragen ist — vorher begann er am Anfang des freien Rests, und
     // Absagen, Verschieben und Warteliste fanden ihn dann nicht mehr.
     if (isGroupCourse) {
-      const sessions: { staffId: string; start: string; end: string; second: SecondPart | null }[] = [];
+      const sessions: { staffId: string; parts: SlotPart[] }[] = [];
       // Einzelne Daten zuerst: gibt es zum selben Beginn beides, gilt das
       // ausdrücklich eingetragene Datum, wie in courseWindows.
       for (const exception of exceptions) {
         // Ein alter Eintrag "zusätzlich frei für alle Angebote" erzeugt
         // keinen Kurstermin.
         if (exception.day !== day || !exception.available || exception.lessonTypeId !== lessonType.id) continue;
-        sessions.push({
-          staffId: exception.staffId,
-          start: exception.startTime,
-          end: exception.endTime,
-          second: secondPartOf(exception, day),
-        });
+        sessions.push({ staffId: exception.staffId, parts: sessionParts(exception, day) });
       }
       for (const rule of rules) {
         if (!ruleAppliesOn(rule, day, weekday)) continue;
         if (cancelledSessions.has(`${rule.staffId}|${day}|${rule.startTime.slice(0, 5)}`)) continue;
-        sessions.push({ staffId: rule.staffId, start: rule.startTime, end: rule.endTime, second: secondPartOf(rule, day) });
+        sessions.push({ staffId: rule.staffId, parts: sessionParts(rule, day) });
       }
       // Derselbe Kurstermin zweimal eingetragen zählt einmal, sonst
       // verdoppelten sich die freien Plätze in der Anzeige.
       const seen = new Set<string>();
       for (const session of sessions) {
-        const start = minutesSinceMidnight(session.start);
+        const start = minutesSinceMidnight(session.parts[0].time);
         if (onlyAt && (onlyAt.day !== day || onlyAt.start !== start)) continue;
         const key = `${session.staffId}|${start}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const end = minutesSinceMidnight(session.end);
-        if (!isFree(cutsFor(session.staffId, day), start, end)) continue;
-        // Der 2. Kurstag muss ebenso frei sein.
-        const second = session.second;
-        if (
-          second &&
-          !isFree(
-            cutsFor(session.staffId, second.day),
-            minutesSinceMidnight(second.startTime),
-            minutesSinceMidnight(second.endTime),
-          )
-        ) {
-          continue;
-        }
-        pushSlot(result, day, start, lessonType, session.staffId, sameOffering, earliest, end, second);
+        // Was die Verordnung nicht (mehr) zulässt, wird nicht verkauft — etwa
+        // eine alte VKU-Serie über zwei Abende, die ins Jahr 2027 läuft.
+        if (courseFormatError(lessonType.slug, session.parts)) continue;
+        // Jeder Kurstag muss frei sein, nicht nur der erste.
+        const free = session.parts.every((part) =>
+          isFree(
+            cutsFor(session.staffId, part.day),
+            minutesSinceMidnight(part.time),
+            minutesSinceMidnight(part.endTime),
+          ),
+        );
+        if (!free) continue;
+        pushSlot(result, session.parts, lessonType, session.staffId, sameOffering, earliest);
       }
       continue;
     }
@@ -486,7 +501,7 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
         if (onlyAt) {
           const fits = onlyAt.start >= window.start && onlyAt.start + lessonType.durationMinutes <= window.end;
           if (onlyAt.day === day && fits) {
-            pushSlot(result, day, onlyAt.start, lessonType, id, sameOffering, earliest);
+            pushSlot(result, lessonParts(day, onlyAt.start, lessonType), lessonType, id, sameOffering, earliest);
           }
           continue;
         }
@@ -495,7 +510,7 @@ async function collectSlots(options: Parameters<typeof findSlots>[0]): Promise<S
           start + lessonType.durationMinutes <= window.end;
           start += step
         ) {
-          pushSlot(result, day, start, lessonType, id, sameOffering, earliest);
+          pushSlot(result, lessonParts(day, start, lessonType), lessonType, id, sameOffering, earliest);
         }
       }
     }
@@ -511,6 +526,7 @@ type Taken = {
   endsAt: Date;
   secondStartsAt: Date | null;
   secondEndsAt: Date | null;
+  furtherDays: CourseDay[];
   lessonTypeId: string | null;
   bufferMinutes: number | null;
 };
@@ -521,16 +537,11 @@ type Occupied = Interval & { lessonTypeId: string | null; bufferMinutes: number 
 function occupiedByStaffDay(taken: Taken[]): Map<string, Occupied[]> {
   const byKey = new Map<string, Occupied[]>();
   for (const booking of taken) {
-    const parts: [Date, Date][] = [[booking.startsAt, booking.endsAt]];
-    // Der 2. Kurstag eines Kurses belegt die Person ebenso.
-    if (booking.secondStartsAt && booking.secondEndsAt) {
-      parts.push([booking.secondStartsAt, booking.secondEndsAt]);
-    }
-    for (const [from, to] of parts) {
-      const key = `${booking.staffId}|${zurichDay(from)}`;
+    for (const part of bookingParts(booking)) {
+      const key = `${booking.staffId}|${part.day}`;
       const entry = {
-        start: minutesSinceMidnight(zurichTime(from)),
-        end: minutesSinceMidnight(zurichTime(to)),
+        start: minutesSinceMidnight(part.time),
+        end: minutesSinceMidnight(part.endTime),
         lessonTypeId: booking.lessonTypeId,
         bufferMinutes: booking.bufferMinutes ?? 0,
       };
@@ -542,48 +553,37 @@ function occupiedByStaffDay(taken: Taken[]): Map<string, Occupied[]> {
   return byKey;
 }
 
+/** Eine Einzellektion: ein Tag, feste Dauer. */
+function lessonParts(day: string, startMinutes: number, lessonType: LessonType): SlotPart[] {
+  const startsAt = zurichToInstant(day, fromMinutes(startMinutes));
+  return [singlePart(startsAt, new Date(startsAt.getTime() + lessonType.durationMinutes * 60_000))];
+}
+
 function pushSlot(
   into: Slot[],
-  day: string,
-  startMinutes: number,
+  /** Ein Kurs dauert, wie er eingetragen ist: der Nothelfer mal einen
+   * ganzen Tag, mal zwei halbe, der VKU vier Abende. */
+  parts: SlotPart[],
   lessonType: LessonType,
   staffId: string,
   /** Kurse: Anmeldungen zum selben Angebot, je Person. */
   sameOfferingByStaff: Map<string, Taken[]>,
   earliest: Date,
-  /** Kurse: Ende des eingetragenen Kurstermins statt der festen Dauer. */
-  endMinutes?: number,
-  second: SecondPart | null = null,
 ): void {
-  const time = fromMinutes(startMinutes);
-  const startsAt = zurichToInstant(day, time);
+  const [{ day, time, startsAt, endsAt }] = parts;
   if (startsAt < earliest) return;
-
-  // Ein Kurs dauert, wie er eingetragen ist: der Nothelfer mal einen ganzen
-  // Tag, mal zwei halbe. Einzellektionen haben ihre feste Dauer.
-  const endsAt =
-    endMinutes !== undefined
-      ? zurichToInstant(day, fromMinutes(endMinutes))
-      : new Date(startsAt.getTime() + lessonType.durationMinutes * 60_000);
 
   const sameOffering = sameOfferingByStaff.get(staffId) ?? [];
 
   // Ein Kurs desselben Angebots zu einer anderen Zeit ist kein belegter Platz,
   // sondern ein überschneidender Termin — etwa ein zweiter VKU am selben Abend.
-  // Beide Kurstage auf beiden Seiten: der 2. Abend eines Montagskurses fällt
+  // Alle Kurstage auf beiden Seiten: der 2. Abend eines Montagskurses fällt
   // sonst unbemerkt auf den 1. Abend eines Mittwochskurses. Angezeigt wurde
   // der dann als frei, und die Buchung scheiterte mit "eben vergeben"
-  // (clashesInLock prüft beide Kurstage).
-  const ownParts: [Date, Date][] = [[startsAt, endsAt]];
-  if (second) {
-    ownParts.push([zurichToInstant(second.day, second.startTime), zurichToInstant(second.day, second.endTime)]);
-  }
-  const collides = sameOffering.some((b) => {
-    if (b.startsAt.getTime() === startsAt.getTime()) return false;
-    const theirs: [Date, Date][] = [[b.startsAt, b.endsAt]];
-    if (b.secondStartsAt && b.secondEndsAt) theirs.push([b.secondStartsAt, b.secondEndsAt]);
-    return theirs.some(([from, to]) => ownParts.some(([ownFrom, ownTo]) => from < ownTo && to > ownFrom));
-  });
+  // (clashesInLock prüft alle Kurstage).
+  const collides = sameOffering.some(
+    (b) => b.startsAt.getTime() !== startsAt.getTime() && partsOverlap(bookingParts(b), parts),
+  );
   if (collides) return;
 
   const alreadyBooked = sameOffering.filter(
@@ -593,42 +593,14 @@ function pushSlot(
   const seatsLeft = lessonType.capacity - alreadyBooked;
   if (seatsLeft <= 0) return;
 
-  into.push({
-    day,
-    time,
-    startsAt,
-    endsAt,
-    staffIds: [staffId],
-    seatsLeft,
-    second: second
-      ? {
-          day: second.day,
-          time: second.startTime,
-          endTime: second.endTime,
-          startsAt: zurichToInstant(second.day, second.startTime),
-          endsAt: zurichToInstant(second.day, second.endTime),
-        }
-      : null,
-  });
-}
-
-/** Dauert der Termin gleich lang und hat er denselben 2. Kurstag? */
-function sameShape(
-  a: { endsAt: Date; second?: { startsAt: Date; endsAt: Date } | null },
-  b: { endsAt: Date; second?: { startsAt: Date; endsAt: Date } | null },
-): boolean {
-  return (
-    a.endsAt.getTime() === b.endsAt.getTime() &&
-    a.second?.startsAt.getTime() === b.second?.startsAt.getTime() &&
-    a.second?.endsAt.getTime() === b.second?.endsAt.getTime()
-  );
+  into.push({ day, time, startsAt, endsAt, staffIds: [staffId], seatsLeft, parts });
 }
 
 /**
  * Gleiche Startzeit bei mehreren Personen zu einem Eintrag zusammenfassen.
  *
  * Nur, wenn der Termin bei beiden derselbe ist: geben zwei Personen zur
- * selben Zeit einen Kurs mit verschiedenem Ende oder 2. Kurstag, bekäme die
+ * selben Zeit einen Kurs mit verschiedenem Ende oder anderen Kurstagen, bekäme die
  * Kundschaft sonst die Zeiten der einen und den Platz bei der anderen.
  * Gewählt wird ein Termin über Tag und Beginn, darum steht zu jedem Beginn
  * nur einer: zuerst der mit dem früheren Schluss, danach der andere. Die
@@ -637,11 +609,10 @@ function sameShape(
  */
 function mergeByStart(slots: Slot[]): Slot[] {
   const byKey = new Map<string, Slot>();
-  const lastEnd = (slot: Slot) => (slot.second?.endsAt ?? slot.endsAt).getTime();
   const sorted = [...slots].sort(
     (a, b) =>
       a.startsAt.getTime() - b.startsAt.getTime() ||
-      lastEnd(a) - lastEnd(b) ||
+      lastEnd(a.parts).getTime() - lastEnd(b.parts).getTime() ||
       a.endsAt.getTime() - b.endsAt.getTime(),
   );
 
@@ -650,7 +621,7 @@ function mergeByStart(slots: Slot[]): Slot[] {
     const existing = byKey.get(key);
     if (!existing) {
       byKey.set(key, { ...slot, staffIds: [...slot.staffIds] });
-    } else if (sameShape(existing, slot)) {
+    } else if (sameParts(existing.parts, slot.parts)) {
       for (const id of slot.staffIds) {
         if (!existing.staffIds.includes(id)) existing.staffIds.push(id);
       }
@@ -736,10 +707,8 @@ async function clashesInLock(
   input: {
     lessonType: LessonType;
     staffId: string;
-    startsAt: Date;
-    endsAt: Date;
-    /** 2. Kurstag, der ebenso frei sein muss. */
-    second?: { startsAt: Date; endsAt: Date } | null;
+    /** Alle Kurstage; jeder muss frei sein. */
+    parts: SlotPart[];
     excludeBookingId?: string;
   },
 ): Promise<boolean> {
@@ -751,20 +720,16 @@ async function clashesInLock(
   // anschliessen, ohne die Fahrzeit dazwischen. 120 Minuten ist die
   // grösste Pause, die sich im Team-Bereich einstellen lässt.
   const reach = 120 * 60_000;
-  // Beide Kurstage des neuen Termins gegen beide Kurstage der bestehenden.
-  const windows = [{ startsAt: input.startsAt, endsAt: input.endsAt }];
-  if (input.second) windows.push(input.second);
-  // Grob vorsortieren: alles im Umkreis beider Kurstage; genau geprüft
-  // wird darunter, mit Pause.
-  const low = new Date(Math.min(...windows.map((w) => w.startsAt.getTime())) - reach);
-  const high = new Date(Math.max(...windows.map((w) => w.endsAt.getTime())) + reach);
+  // Grob vorsortieren: alles, was in den Zeitraum hineinreicht, auch Kurse,
+  // die Wochen vorher begonnen haben. Genau geprüft wird darunter, Kurstag
+  // gegen Kurstag und mit Pause.
+  const [first] = input.parts;
+  const low = zurichToInstant(addDays(first.day, -COURSE_MAX_OFFSET - 1), "00:00");
+  const high = new Date(lastEnd(input.parts).getTime() + reach);
   const nearby = await tx
     .select({
       id: bookings.id,
-      startsAt: bookings.startsAt,
-      endsAt: bookings.endsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
+      ...bookingTimes,
       lessonTypeId: bookings.lessonTypeId,
       bufferMinutes: lessonTypes.bufferMinutes,
     })
@@ -774,14 +739,8 @@ async function clashesInLock(
       and(
         eq(bookings.staffId, input.staffId),
         occupiesTime(),
-        or(
-          and(lt(bookings.startsAt, high), gt(bookings.endsAt, low)),
-          and(
-            isNotNull(bookings.secondStartsAt),
-            lt(bookings.secondStartsAt, high),
-            gt(bookings.secondEndsAt, low),
-          ),
-        ),
+        gte(bookings.startsAt, low),
+        lt(bookings.startsAt, high),
         input.excludeBookingId ? ne(bookings.id, input.excludeBookingId) : undefined,
       ),
     );
@@ -794,19 +753,9 @@ async function clashesInLock(
     const pause = shared
       ? 0
       : Math.max(input.lessonType.bufferMinutes, row.bufferMinutes ?? 0) * 60_000;
-    const parts = [{ startsAt: row.startsAt, endsAt: row.endsAt }];
-    if (row.secondStartsAt && row.secondEndsAt) {
-      parts.push({ startsAt: row.secondStartsAt, endsAt: row.secondEndsAt });
-    }
     // Ein Termin, der genau dann endet, wenn dieser beginnt, ist keine
     // Überschneidung — sonst liessen sich zwei Kurse nicht hintereinander legen.
-    return parts.some((part) =>
-      windows.some(
-        (window) =>
-          part.startsAt.getTime() < window.endsAt.getTime() + pause &&
-          part.endsAt.getTime() > window.startsAt.getTime() - pause,
-      ),
-    );
+    return partsOverlap(bookingParts(row), input.parts, pause);
   });
 
   if (input.lessonType.capacity <= 1) return clash.length > 0;
@@ -817,7 +766,7 @@ async function clashesInLock(
   const sameCourse = clash.filter(
     (row) =>
       row.lessonTypeId === input.lessonType.id &&
-      row.startsAt.getTime() === input.startsAt.getTime(),
+      row.startsAt.getTime() === first.startsAt.getTime(),
   );
   return clash.length > sameCourse.length || sameCourse.length >= input.lessonType.capacity;
 }
@@ -833,23 +782,21 @@ async function stillOffered(
   input: {
     lessonType: LessonType;
     staffId: string;
-    startsAt: Date;
-    endsAt: Date;
-    second: { startsAt: Date; endsAt: Date } | null;
+    parts: SlotPart[];
     excludeBookingId?: string;
   },
 ): Promise<boolean> {
   const slots = await collectSlots({
     lessonType: input.lessonType,
-    fromDay: zurichDay(input.startsAt),
+    fromDay: input.parts[0].day,
     days: 1,
     staffId: input.staffId,
     excludeBookingId: input.excludeBookingId,
     ignoreLeadTime: true,
-    onlyAt: input.startsAt,
+    onlyAt: input.parts[0].startsAt,
     executor: tx,
   });
-  return slots.some((slot) => sameShape(slot, input));
+  return slots.some((slot) => sameParts(slot.parts, input.parts));
 }
 
 const NOT_FREE = "Dieser Termin ist nicht mehr frei. Bitte wähle einen anderen.";
@@ -865,9 +812,8 @@ export async function moveBooking(input: {
   lessonType: LessonType;
   staffId: string;
   startsAt: Date;
-  /** Kurse: Ende und 2. Kurstag aus dem gewählten Kurstermin (Slot). */
-  endsAt?: Date;
-  second?: { startsAt: Date; endsAt: Date } | null;
+  /** Kurse: alle Kurstage aus dem gewählten Kurstermin (Slot). */
+  parts?: SlotPart[];
   retentionDays: number;
   /** Verschiebt die Fahrschule, darf die Kundschaft danach kostenlos absagen. */
   movedBy: "kundschaft" | "fahrschule";
@@ -883,12 +829,11 @@ export async function moveBooking(input: {
    */
   mustBeOffered?: boolean;
 }): Promise<{ ok: true } | { error: string }> {
-  const endsAt =
-    input.endsAt ?? new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000);
-  const second = input.second ?? null;
-  const lastEnd = second?.endsAt ?? endsAt;
+  const parts = input.parts ?? [
+    singlePart(input.startsAt, new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000)),
+  ];
   const purgeAfter = new Date(
-    Math.max(lastEnd.getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
+    Math.max(lastEnd(parts).getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
   );
 
   try {
@@ -896,9 +841,7 @@ export async function moveBooking(input: {
       const target = {
         lessonType: input.lessonType,
         staffId: input.staffId,
-        startsAt: input.startsAt,
-        endsAt,
-        second,
+        parts,
         excludeBookingId: input.bookingId,
       };
       if (await clashesInLock(tx, target)) return { error: JUST_TAKEN };
@@ -911,12 +854,10 @@ export async function moveBooking(input: {
         // noch an den früheren Termin.
         .set({
           staffId: input.staffId,
-          startsAt: input.startsAt,
-          endsAt,
-          secondStartsAt: second?.startsAt ?? null,
-          secondEndsAt: second?.endsAt ?? null,
+          ...bookingColumns(parts),
           purgeAfter,
           reminderSentAt: null,
+          followupRemindedDay: null,
           noShowAt: null,
           movedBy: input.movedBy,
           updatedAt: new Date(),
@@ -965,9 +906,8 @@ export async function createBooking(input: {
   confirmation?: { token: string; expiresAt: Date };
   /** Häkchen "darf einmal um eine Google-Bewertung bitten". */
   reviewConsent?: boolean;
-  /** Kurse: Ende und 2. Kurstag aus dem gewählten Kurstermin (Slot). */
-  endsAt?: Date;
-  second?: { startsAt: Date; endsAt: Date } | null;
+  /** Kurse: alle Kurstage aus dem gewählten Kurstermin (Slot). */
+  parts?: SlotPart[];
   /**
    * Muss die Zeit angeboten sein (Verfügbarkeit, Kurstermin)? Ohne Angabe
    * nur bei Online-Buchungen; das Team darf auch ausserhalb der
@@ -975,15 +915,14 @@ export async function createBooking(input: {
    */
   mustBeOffered?: boolean;
 }): Promise<{ reference: string; cancelToken: string } | { error: string }> {
-  const endsAt =
-    input.endsAt ?? new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000);
-  const second = input.second ?? null;
+  const parts = input.parts ?? [
+    singlePart(input.startsAt, new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000)),
+  ];
   const mustBeOffered = input.mustBeOffered ?? input.confirmation !== undefined;
   const cancelToken = newCancelToken();
   // Aufbewahrt wird ab dem letzten Kurstag.
-  const lastEnd = second?.endsAt ?? endsAt;
   const purgeAfter = new Date(
-    Math.max(lastEnd.getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
+    Math.max(lastEnd(parts).getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
   );
 
   const save = (reference: string) =>
@@ -991,9 +930,7 @@ export async function createBooking(input: {
       const target = {
         lessonType: input.lessonType,
         staffId: input.staffId,
-        startsAt: input.startsAt,
-        endsAt,
-        second,
+        parts,
       };
       if (await clashesInLock(tx, target)) return { error: JUST_TAKEN };
       if (mustBeOffered && !(await stillOffered(tx, target))) return { error: NOT_FREE };
@@ -1003,10 +940,7 @@ export async function createBooking(input: {
         cancelToken,
         staffId: input.staffId,
         lessonTypeId: input.lessonType.id,
-        startsAt: input.startsAt,
-        endsAt,
-        secondStartsAt: second?.startsAt ?? null,
-        secondEndsAt: second?.endsAt ?? null,
+        ...bookingColumns(parts),
         status: input.confirmation ? "angefragt" : "bestaetigt",
         confirmToken: input.confirmation?.token ?? null,
         confirmExpiresAt: input.confirmation?.expiresAt ?? null,

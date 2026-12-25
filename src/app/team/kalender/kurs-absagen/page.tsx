@@ -1,3 +1,6 @@
+import { CourseDays } from "@/components/course-days";
+import { bookingParts } from "@/lib/course-parts";
+import { bookingTimes } from "@/lib/booking";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
@@ -23,8 +26,7 @@ export default async function KursAbsagenPage({ searchParams }: { searchParams: 
     ? await db
         .select({
           lessonTypeId: bookings.lessonTypeId,
-          startsAt: bookings.startsAt,
-          secondStartsAt: bookings.secondStartsAt,
+          ...bookingTimes,
         })
         .from(bookings)
         .where(eq(bookings.id, id))
@@ -52,11 +54,7 @@ export default async function KursAbsagenPage({ searchParams }: { searchParams: 
 
         <div className="surface bg-paper p-5 md:p-6 mt-6">
           <p className="font-bold text-lg">{lessonType.name}</p>
-          <p className="nums text-slate">
-            {formatDayLong(day)}, {zurichTime(entry.startsAt)} Uhr
-            {entry.secondStartsAt &&
-              ` und ${formatDayLong(zurichDay(entry.secondStartsAt))}, ${zurichTime(entry.secondStartsAt)} Uhr`}
-          </p>
+          <CourseDays parts={bookingParts(entry)} />
           <p className="mt-3">
             {participants.length} {participants.length === 1 ? "Anmeldung" : "Anmeldungen"}
             {waiting.length > 0 && `, ${waiting.length} auf der Warteliste`}

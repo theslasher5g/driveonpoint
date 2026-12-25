@@ -1,3 +1,4 @@
+import { bookingParts, COURSE_MAX_OFFSET, expandByDay, lastStart, sessionDays } from "@/lib/course-parts";
 import { and, eq, gte, inArray, lte, or } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
@@ -8,7 +9,7 @@ import {
   staff,
   staffLessonTypes,
 } from "@/lib/db/schema";
-import { occupiesTime } from "@/lib/booking";
+import { bookingTimes, mayFallBetween, occupiesTime } from "@/lib/booking";
 import { ruleAppliesOn } from "@/lib/availability-rules";
 import { customerHistories, describeHistory, type CustomerHistory } from "@/lib/customer-history";
 import { env } from "@/lib/env";
@@ -52,7 +53,9 @@ type Entry = {
   /** Beginn des ganzen Termins, auch auf der Karte des 2. Kurstags. */
   beginsAt: Date;
   /** Kurs über zwei Tage: 1. oder 2. Kurstag; sonst null. */
-  part: 1 | 2 | null;
+  part: number | null;
+  /** Letzter Kurstag, für die Bitte um eine Bewertung. */
+  lastStartsAt: Date;
 };
 
 /** Ein Verfügbarkeitsfenster einer Person — mehrere Angebote zur selben Zeit zusammengefasst. */
@@ -107,10 +110,7 @@ export async function WeekView({
     db
       .select({
         id: bookings.id,
-        startsAt: bookings.startsAt,
-        endsAt: bookings.endsAt,
-        secondStartsAt: bookings.secondStartsAt,
-        secondEndsAt: bookings.secondEndsAt,
+        ...bookingTimes,
         status: bookings.status,
         noShowAt: bookings.noShowAt,
         cancelledBy: bookings.cancelledBy,
@@ -134,17 +134,7 @@ export async function WeekView({
           // Abgesagte bleiben sichtbar, verfallene Anfragen (nie per Mail
           // bestätigt) dagegen nicht.
           or(eq(bookings.status, "abgesagt"), occupiesTime()),
-          or(
-            and(
-              gte(bookings.startsAt, zurichToInstant(start, "00:00")),
-              lte(bookings.startsAt, zurichToInstant(end, "23:59")),
-            ),
-            // Kurse, deren 2. Kurstag in diese Woche fällt.
-            and(
-              gte(bookings.secondStartsAt, zurichToInstant(start, "00:00")),
-              lte(bookings.secondStartsAt, zurichToInstant(end, "23:59")),
-            ),
-          ),
+          mayFallBetween(zurichToInstant(start, "00:00"), zurichToInstant(end, "23:59")),
         ),
       ),
     db
@@ -155,6 +145,10 @@ export async function WeekView({
         weekday: availabilityRules.weekday,
         startTime: availabilityRules.startTime,
         endTime: availabilityRules.endTime,
+        secondDayOffset: availabilityRules.secondDayOffset,
+        secondStartTime: availabilityRules.secondStartTime,
+        secondEndTime: availabilityRules.secondEndTime,
+        furtherDays: availabilityRules.furtherDays,
         validFrom: availabilityRules.validFrom,
         validUntil: availabilityRules.validUntil,
         lessonName: lessonTypes.name,
@@ -184,6 +178,10 @@ export async function WeekView({
         day: availabilityExceptions.day,
         startTime: availabilityExceptions.startTime,
         endTime: availabilityExceptions.endTime,
+        secondDayOffset: availabilityExceptions.secondDayOffset,
+        secondStartTime: availabilityExceptions.secondStartTime,
+        secondEndTime: availabilityExceptions.secondEndTime,
+        furtherDays: availabilityExceptions.furtherDays,
         available: availabilityExceptions.available,
         cancelledSession: availabilityExceptions.cancelledSession,
         note: availabilityExceptions.note,
@@ -196,7 +194,8 @@ export async function WeekView({
       .where(
         and(
           inArray(availabilityExceptions.staffId, visibleIds),
-          gte(availabilityExceptions.day, start),
+          // Auch Kurse, die vorher beginnen und hier noch einen Kurstag haben.
+          gte(availabilityExceptions.day, addDays(start, -COURSE_MAX_OFFSET)),
           lte(availabilityExceptions.day, end),
         ),
       ),
@@ -217,16 +216,15 @@ export async function WeekView({
       ? await waitlistsBetween(zurichToInstant(start, "00:00"), zurichToInstant(end, "23:59"))
       : [];
 
-  // Ein Kurs über zwei Tage erscheint an beiden Tagen, als 1. und 2. Kurstag.
-  const shown = entries.flatMap((entry): Entry[] => {
-    const { secondStartsAt, secondEndsAt, ...booking } = entry;
-    const rest = { ...booking, beginsAt: entry.startsAt };
-    if (!secondStartsAt || !secondEndsAt) return [{ ...rest, part: null }];
-    return [
-      { ...rest, part: 1 },
-      { ...rest, startsAt: secondStartsAt, endsAt: secondEndsAt, part: 2 },
-    ];
-  });
+  // Ein Kurs über mehrere Tage erscheint an jedem davon.
+  const shown = expandByDay(entries).map(({ part, partIndex, partCount, ...booking }): Entry => ({
+    ...booking,
+    startsAt: part.startsAt,
+    endsAt: part.endsAt,
+    beginsAt: booking.startsAt,
+    lastStartsAt: lastStart(bookingParts(booking)),
+    part: partCount > 1 ? partIndex + 1 : null,
+  }));
 
   const nameOf = new Map(people.map((person) => [person.id, person.name]));
   // Wer nur den eigenen Kalender sieht, muss seinen Namen nicht auf jeder Karte lesen.
@@ -255,21 +253,33 @@ export async function WeekView({
             free.set(key, block);
           };
           for (const rule of rules) {
-            if (!ruleAppliesOn(rule, day, weekday)) continue;
-            // Ein ausgefallener Termin einer Kursserie ist nicht frei.
-            const skipped = exceptions.some(
-              (entry) =>
-                entry.cancelledSession &&
-                entry.day === day &&
-                entry.staffId === rule.staffId &&
-                entry.lessonTypeId === rule.lessonTypeId &&
-                entry.startTime.slice(0, 5) === rule.startTime.slice(0, 5),
-            );
-            if (skipped) continue;
-            addFree(rule.staffId, rule.startTime.slice(0, 5), rule.endTime.slice(0, 5), rule.lessonName);
+            // Weitere Kurstage gehören zum Kurs, der entsprechend früher beginnt.
+            for (const next of [
+              { offset: 0, start: rule.startTime, end: rule.endTime },
+              ...sessionDays(rule),
+            ]) {
+              const first = addDays(day, -next.offset);
+              if (!ruleAppliesOn(rule, first, zurichWeekday(first))) continue;
+              // Ein ausgefallener Termin einer Kursserie ist nicht frei.
+              const skipped = exceptions.some(
+                (entry) =>
+                  entry.cancelledSession &&
+                  entry.day === first &&
+                  entry.staffId === rule.staffId &&
+                  entry.lessonTypeId === rule.lessonTypeId &&
+                  entry.startTime.slice(0, 5) === rule.startTime.slice(0, 5),
+              );
+              if (skipped) continue;
+              addFree(rule.staffId, next.start.slice(0, 5), next.end.slice(0, 5), rule.lessonName);
+            }
           }
           for (const entry of exceptions) {
-            if (entry.day !== day || !entry.available) continue;
+            if (!entry.available) continue;
+            const part = [
+              { offset: 0, start: entry.startTime, end: entry.endTime },
+              ...sessionDays(entry),
+            ].find((next) => addDays(entry.day, next.offset) === day);
+            if (!part) continue;
             // Kurstermin oder Zusatzzeit für ein bestimmtes Angebot: nur,
             // wenn die Person es anbietet und es aktiv ist.
             if (
@@ -278,12 +288,7 @@ export async function WeekView({
             ) {
               continue;
             }
-            addFree(
-              entry.staffId,
-              entry.startTime.slice(0, 5),
-              entry.endTime.slice(0, 5),
-              entry.lessonName ?? "alle Angebote",
-            );
+            addFree(entry.staffId, part.start.slice(0, 5), part.end.slice(0, 5), entry.lessonName ?? "alle Angebote");
           }
 
           const dayEntries = shown.filter((entry) => zurichDay(entry.startsAt) === day);

@@ -9,6 +9,7 @@ import { site } from "@/lib/site";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
+  title: { default: "Team-Bereich", template: `%s — Team ${site.name}` },
   // Der interne Bereich gehört nicht in Suchmaschinen.
   robots: { index: false, follow: false, nocache: true },
 };

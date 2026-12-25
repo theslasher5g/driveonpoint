@@ -42,10 +42,15 @@ export async function readChecks() {
   return db.select().from(systemChecks);
 }
 
-export async function setAlertedAt(at: Date | null): Promise<void> {
+/** Zeile, in der steht, wann zuletzt vor diesem Problem gewarnt wurde. */
+export const alarmKey = (problem: string) => `alarm:${problem}`;
+
+/** Mehrere auf einmal: eine Warnung nennt alle Probleme, die gerade bestehen. */
+export async function setAlertedAt(problems: string[], at: Date | null): Promise<void> {
+  if (problems.length === 0) return;
   await db
     .insert(systemChecks)
-    .values({ key: "alarm", alertedAt: at })
+    .values(problems.map((problem) => ({ key: alarmKey(problem), alertedAt: at })))
     .onConflictDoUpdate({ target: systemChecks.key, set: { alertedAt: at } });
 }
 

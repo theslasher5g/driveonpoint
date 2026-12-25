@@ -1,11 +1,21 @@
 import "server-only";
-import { and, isNull, lte, sql } from "drizzle-orm";
+import { and, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import { db } from "./db";
-import { auditLog, bookings } from "./db/schema";
+import { auditLog, availabilityExceptions, bookings } from "./db/schema";
+import { env } from "./env";
 import { pruneSessions } from "./auth/session";
 import { pruneRateLimits } from "./rate-limit";
 import { deleteExpiredRequests } from "./reminders";
+import { rememberReviewRequests } from "./reviews";
+import { addDays, todayInZurich } from "./time";
 import { pruneWaitlist } from "./waitlist";
+
+/**
+ * So lange bleibt das Protokoll stehen: lang genug, um einen Vorfall oder eine
+ * Preisänderung auch Monate später nachzuvollziehen, aber nicht auf Dauer —
+ * es enthält Namen des Teams und wann sich wer angemeldet hat.
+ */
+const AUDIT_RETENTION_MONTHS = 12;
 
 /**
  * Löscht die Personendaten der Kundschaft nach Ablauf der Aufbewahrungsfrist.
@@ -20,6 +30,7 @@ import { pruneWaitlist } from "./waitlist";
  */
 export async function purgeExpiredCustomerData(): Promise<number> {
   const now = new Date();
+  await rememberReviewRequests(now);
 
   const purged = await db
     .update(bookings)
@@ -53,6 +64,30 @@ export async function purgeExpiredCustomerData(): Promise<number> {
   return purged.length;
 }
 
+/**
+ * Bemerkungen zu vergangenen Abwesenheiten („Arzttermin“, „Operation“) können
+ * Gesundheitsdaten sein. Nach derselben Frist wie bei den Kundendaten
+ * verschwindet der Text; die Zeile selbst bleibt, der Kalender zeigt weiterhin,
+ * wann jemand abwesend war.
+ */
+async function clearOldAbsenceNotes(): Promise<void> {
+  await db
+    .update(availabilityExceptions)
+    .set({ note: null })
+    .where(
+      and(
+        isNotNull(availabilityExceptions.note),
+        lt(availabilityExceptions.day, addDays(todayInZurich(), -env.retentionDays)),
+      ),
+    );
+}
+
+async function pruneAuditLog(): Promise<void> {
+  await db
+    .delete(auditLog)
+    .where(lt(auditLog.occurredAt, sql`now() - make_interval(months => ${AUDIT_RETENTION_MONTHS})`));
+}
+
 /** Vollständiger Aufräumlauf, täglich angestossen. */
 export async function runRetention(): Promise<{ bookings: number }> {
   const count = await purgeExpiredCustomerData();
@@ -62,5 +97,7 @@ export async function runRetention(): Promise<{ bookings: number }> {
   await pruneWaitlist();
   await pruneSessions();
   await pruneRateLimits();
+  await clearOldAbsenceNotes();
+  await pruneAuditLog();
   return { bookings: count };
 }

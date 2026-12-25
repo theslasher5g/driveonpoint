@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { asc } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
@@ -5,6 +6,8 @@ import { lessonTypes } from "@/lib/db/schema";
 import { LessonTypeEditor } from "@/components/lesson-type-editor";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Preise und Angebote" };
 
 export default async function PreisePage() {
   await requirePermission("preise.verwalten");

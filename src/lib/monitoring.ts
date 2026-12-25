@@ -1,5 +1,5 @@
 import "server-only";
-import { readChecks, setAlertedAt } from "./checks";
+import { alarmKey, readChecks, setAlertedAt } from "./checks";
 import { env } from "./env";
 import { escapeHtml, mailLayout, sendMail } from "./mail";
 import { site } from "./site";
@@ -16,8 +16,10 @@ import { site } from "./site";
  * auch die Warnung nicht an. Deshalb steht dasselbe in der Team-Übersicht.
  */
 
+const PROBLEM_KEYS = ["mail", "stuendlich", "aufraeumen"] as const;
+
 export type Problem = {
-  key: "mail" | "stuendlich" | "aufraeumen";
+  key: (typeof PROBLEM_KEYS)[number];
   title: string;
   detail: string;
 };
@@ -35,7 +37,7 @@ const CRON_LABEL = {
   aufraeumen: "Der tägliche Aufräumlauf (Löschen von Kundendaten nach 30 Tagen)",
 };
 
-/** Eine Warnung höchstens so oft wiederholen, solange das Problem besteht. */
+/** Eine Warnung vor demselben Problem höchstens so oft wiederholen, solange es besteht. */
 const REPEAT_ALERT_AFTER = 12 * HOUR;
 
 function formatWhen(at: Date): string {
@@ -105,17 +107,21 @@ export function alertRecipient(): string {
 
 /**
  * Schickt eine Warnung, sobald etwas nicht stimmt, und eine Entwarnung, wenn
- * es wieder läuft. Solange das Problem besteht, höchstens alle 12 Stunden
- * erneut. Wirft nie.
+ * es wieder läuft. Solange dasselbe Problem besteht, höchstens alle 12 Stunden
+ * erneut; kommt ein anderes dazu, geht sofort eine Mail raus. Wirft nie.
  */
 export async function checkAndAlert(now: Date = new Date()): Promise<void> {
   try {
     const problems = await currentProblems(now);
-    const alarm = (await readChecks()).find((row) => row.key === "alarm");
-    const alertedAt = alarm?.alertedAt ?? null;
+    const checks = await readChecks();
 
     if (problems.length > 0) {
-      if (alertedAt && now.getTime() - alertedAt.getTime() < REPEAT_ALERT_AFTER) return;
+      const alertedAt = new Map(checks.map((row) => [row.key, row.alertedAt]));
+      const due = problems.some((problem) => {
+        const last = alertedAt.get(alarmKey(problem.key));
+        return !last || now.getTime() - last.getTime() >= REPEAT_ALERT_AFTER;
+      });
+      if (!due) return;
       await sendMail({
         to: alertRecipient(),
         subject: `Website: ${problems.map((problem) => problem.title).join(", ")}`,
@@ -139,11 +145,19 @@ export async function checkAndAlert(now: Date = new Date()): Promise<void> {
 <p style="margin:0;color:#515052;font-size:14px;">Diese Mail kommt erneut, solange das Problem besteht, höchstens alle 12 Stunden.</p>`,
         ),
       });
-      await setAlertedAt(now);
+      await setAlertedAt(
+        problems.map((problem) => problem.key),
+        now,
+      );
       return;
     }
 
-    if (alertedAt) {
+    // Erst wenn nichts mehr klemmt: ein Problem, das kommt und geht, während
+    // ein anderes besteht, löste sonst bei jeder Prüfung eine neue Mail aus.
+    const alerted = PROBLEM_KEYS.filter((key) =>
+      checks.some((row) => row.key === alarmKey(key) && row.alertedAt),
+    );
+    if (alerted.length > 0) {
       await sendMail({
         to: alertRecipient(),
         subject: "Website: wieder alles in Ordnung",
@@ -153,7 +167,7 @@ export async function checkAndAlert(now: Date = new Date()): Promise<void> {
           `<p style="margin:0;">Die zuletzt gemeldeten Probleme auf der Website sind behoben. Es ist nichts weiter zu tun.</p>`,
         ),
       });
-      await setAlertedAt(null);
+      await setAlertedAt(alerted, null);
     }
   } catch (error) {
     // Ist der Mailversand gestört, scheitert auch die Warnung. Die

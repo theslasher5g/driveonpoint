@@ -1,5 +1,5 @@
 import { accountingReport } from "@/lib/accounting";
-import { renderAccountingPdf } from "@/lib/accounting-pdf";
+import { MAX_PDF_ROWS, renderAccountingPdf } from "@/lib/accounting-pdf";
 import { can } from "@/lib/auth/permissions";
 import { currentUser } from "@/lib/auth/session";
 
@@ -25,7 +25,24 @@ export async function GET(request: Request) {
 
   const report = await accountingReport(year, month);
   const label = month ? `${year}-${String(month).padStart(2, "0")}` : String(year);
-  const pdf = await renderAccountingPdf(report, year, month);
+
+  // Eine lesbare Meldung statt einer leeren Seite: der Knopf öffnet diese Adresse direkt.
+  const failed = (reason: string, status: number) =>
+    new Response(`${reason} Bitte einen einzelnen Monat wählen oder das CSV herunterladen.`, {
+      status,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  if (report.rows.length + report.chargeable.length > MAX_PDF_ROWS) {
+    return failed(`Für ein PDF sind das zu viele Termine (höchstens ${MAX_PDF_ROWS}).`, 413);
+  }
+
+  let pdf: Buffer;
+  try {
+    pdf = await renderAccountingPdf(report, year, month);
+  } catch (error) {
+    console.error("Journal als PDF fehlgeschlagen:", error);
+    return failed("Das PDF konnte nicht erstellt werden.", 503);
+  }
 
   return new Response(new Uint8Array(pdf), {
     headers: {

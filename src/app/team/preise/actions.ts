@@ -1,14 +1,33 @@
 "use server";
 
-import { eq } from "drizzle-orm";
+import { and, eq, gt } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { after } from "next/server";
 import { z } from "zod";
 import { record } from "@/lib/audit";
 import { assertPermission } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
-import { lessonTypes } from "@/lib/db/schema";
+import { lessonTypes, waitlistEntries, type LessonType } from "@/lib/db/schema";
+import { formatPrice } from "@/lib/time";
+import { notifyWaitlist } from "@/lib/waitlist";
 
-export type PriceState = { error?: string; ok?: string };
+const FIELDS = [
+  "name",
+  "beschreibung",
+  "preis",
+  "dauer",
+  "pause",
+  "plaetze",
+  "vorlauf",
+  "aktiv",
+] as const;
+
+export type PriceState = {
+  error?: string;
+  ok?: string;
+  /** Nur bei einem Fehler: die Eingaben, damit das Formular sie wieder zeigen kann. */
+  values?: Record<(typeof FIELDS)[number], string>;
+};
 
 /**
  * Beträge werden als Franken eingegeben und als Rappen gespeichert.
@@ -29,6 +48,33 @@ const schema = z.object({
   aktiv: z.enum(["ja", "nein"]),
 });
 
+/** Was sich geändert hat, für das Protokoll: „90.00 → 95.00“. Leer: nichts. */
+function changes(before: LessonType, after: LessonType): Record<string, string> {
+  const yesNo = (value: boolean) => (value ? "ja" : "nein");
+  const result: Record<string, string> = {};
+  const compare = (key: string, from: string | number, to: string | number) => {
+    if (from !== to) result[key] = `${from} → ${to}`;
+  };
+  compare("name", before.name, after.name);
+  compare("preis", `CHF ${formatPrice(before.priceRappen)}`, `CHF ${formatPrice(after.priceRappen)}`);
+  compare("dauer", before.durationMinutes, after.durationMinutes);
+  compare("pause", before.bufferMinutes, after.bufferMinutes);
+  compare("plaetze", before.capacity, after.capacity);
+  compare("vorlauf", before.leadTimeHours, after.leadTimeHours);
+  compare("buchbar", yesNo(before.active), yesNo(after.active));
+  if (before.shortDescription !== after.shortDescription) result.beschreibung = "geändert";
+  return result;
+}
+
+/** Mehr Plätze machen ausgebuchte Kurse wieder buchbar — wer wartet, erfährt es. */
+async function notifyWaitlists(lessonTypeId: string): Promise<void> {
+  const sessions = await db
+    .selectDistinct({ startsAt: waitlistEntries.startsAt })
+    .from(waitlistEntries)
+    .where(and(eq(waitlistEntries.lessonTypeId, lessonTypeId), gt(waitlistEntries.startsAt, new Date())));
+  for (const session of sessions) await notifyWaitlist(lessonTypeId, session.startsAt);
+}
+
 export async function updateLessonTypeAction(
   _previous: PriceState,
   formData: FormData,
@@ -47,30 +93,53 @@ export async function updateLessonTypeAction(
     aktiv: formData.get("aktiv"),
   });
 
-  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  if (!parsed.success) {
+    return {
+      error: parsed.error.issues[0].message,
+      values: Object.fromEntries(
+        FIELDS.map((field) => [field, String(formData.get(field) ?? "")]),
+      ) as PriceState["values"],
+    };
+  }
 
   const input = parsed.data;
   const priceRappen = Math.round(input.preis * 100);
 
-  await db
-    .update(lessonTypes)
-    .set({
-      name: input.name,
-      shortDescription: input.beschreibung,
-      priceRappen,
-      durationMinutes: input.dauer,
-      bufferMinutes: input.pause,
-      capacity: input.plaetze,
-      leadTimeHours: input.vorlauf,
-      active: input.aktiv === "ja",
-      updatedAt: new Date(),
-    })
-    .where(eq(lessonTypes.id, input.id));
-
-  await record("preis.geaendert", { id: user.id, label: user.name }, {
-    angebot: input.name,
-    preisRappen: priceRappen,
+  const saved = await db.transaction(async (tx) => {
+    const [before] = await tx
+      .select()
+      .from(lessonTypes)
+      .where(eq(lessonTypes.id, input.id))
+      .for("update");
+    if (!before) return null;
+    const [now] = await tx
+      .update(lessonTypes)
+      .set({
+        name: input.name,
+        shortDescription: input.beschreibung,
+        priceRappen,
+        durationMinutes: input.dauer,
+        bufferMinutes: input.pause,
+        capacity: input.plaetze,
+        leadTimeHours: input.vorlauf,
+        active: input.aktiv === "ja",
+        updatedAt: new Date(),
+      })
+      .where(eq(lessonTypes.id, input.id))
+      .returning();
+    return { before, now };
   });
+  if (!saved) return { error: "Dieses Angebot gibt es nicht mehr. Bitte lade die Seite neu." };
+
+  const changed = changes(saved.before, saved.now);
+  if (Object.keys(changed).length > 0) {
+    await record("preis.geaendert", { id: user.id, label: user.name }, { angebot: input.name, ...changed });
+  }
+
+  if (saved.now.active && saved.now.capacity > saved.before.capacity) {
+    // Nach der Antwort: bei einer langen Warteliste dauert der Versand.
+    after(() => notifyWaitlists(input.id));
+  }
 
   revalidatePath("/team/preise");
   revalidatePath("/preise");

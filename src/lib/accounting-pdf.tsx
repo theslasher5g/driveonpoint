@@ -1,15 +1,8 @@
 import "server-only";
-import {
-  Document,
-  Page,
-  Path,
-  Rect,
-  StyleSheet,
-  Svg,
-  Text,
-  View,
-  renderToBuffer,
-} from "@react-pdf/renderer";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
+import type { ReactElement, ReactNode } from "react";
+import { Document, Page, Path, Rect, StyleSheet, Svg, Text, View } from "@react-pdf/renderer";
 import type { AccountingReport, JournalRow } from "./accounting";
 import { site } from "./site";
 import { formatDayLong, formatPrice, monthName, zurichDay, zurichTime } from "./time";
@@ -18,16 +11,25 @@ import { formatDayLong, formatPrice, monthName, zurichDay, zurichTime } from "./
  * Leistungsjournal als PDF — dieselben Zahlen wie die Seite und das CSV,
  * nur zum Ablegen oder Weiterreichen an ein Treuhandbüro.
  *
- * Eingebettete Schriften brauchen eine TTF-Datei; die Website liefert ihre
- * eigene Schrift nur als woff2 aus. Statt sie eigens zu konvertieren, nutzt
- * das PDF die eingebauten PDF-Schriften Helvetica und Courier — Courier für
- * Zahlen, Zeiten und Referenzen greift dieselbe Idee der Schreibmaschinen-
- * ziffern auf, die auf der Website die Klasse "nums" übernimmt.
+ * Text steht in Liberation Sans (public/fonts, freie Lizenz OFL), gleich breit
+ * wie Helvetica. Die eingebaute PDF-Schrift Helvetica kennt nur westeuropäische
+ * Zeichen und macht aus Namen wie „Marić“ oder „Şahin“ Buchstabensalat.
+ * Zahlen, Zeiten und Referenzen bleiben im eingebauten Courier — dieselbe Idee
+ * der Schreibmaschinenziffern, die auf der Website die Klasse "nums" übernimmt.
  *
  * Farben sind als literale Werte übernommen, nicht aus globals.css gelesen:
  * ein PDF-Renderer läuft ausserhalb des Browsers und kennt keine CSS-
  * Bezeichner. Wer die Markenfarben ändert, muss sie hier von Hand nachziehen.
  */
+
+const SANS = "Liberation Sans";
+const SANS_BOLD = "Liberation Sans Bold";
+
+/** Relativ zum Startverzeichnis; der Container kopiert public/ neben server.js. */
+const FONT_FILES = {
+  [SANS]: "public/fonts/LiberationSans-Regular.ttf",
+  [SANS_BOLD]: "public/fonts/LiberationSans-Bold.ttf",
+};
 
 const COLOR = {
   signal: "#FF312E",
@@ -45,7 +47,7 @@ const styles = StyleSheet.create({
     paddingTop: 96,
     paddingBottom: 56,
     paddingHorizontal: 40,
-    fontFamily: "Helvetica",
+    fontFamily: SANS,
     fontSize: 9.5,
     color: COLOR.deep,
   },
@@ -64,7 +66,7 @@ const styles = StyleSheet.create({
     marginRight: 10,
   },
   headerName: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 15,
     color: COLOR.paper,
   },
@@ -79,7 +81,7 @@ const styles = StyleSheet.create({
     alignItems: "flex-end",
   },
   headerTitle: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 12,
     color: COLOR.paper,
   },
@@ -114,12 +116,12 @@ const styles = StyleSheet.create({
     lineHeight: 1.5,
   },
   metaLabel: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     color: COLOR.deep,
     marginBottom: 2,
   },
   sectionTitle: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 12,
     marginBottom: 10,
     marginTop: 4,
@@ -176,7 +178,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   summaryNameHead: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 8,
     color: COLOR.slate,
     textTransform: "uppercase",
@@ -198,7 +200,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   journalHeadCell: {
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 7.5,
     color: COLOR.paper,
     textTransform: "uppercase",
@@ -232,7 +234,7 @@ const styles = StyleSheet.create({
   },
   totalLabel: {
     flex: 1,
-    fontFamily: "Helvetica-Bold",
+    fontFamily: SANS_BOLD,
     fontSize: 9.5,
   },
   totalAmount: {
@@ -272,9 +274,18 @@ function Footer({ generatedAt }: { generatedAt: string }) {
   return (
     <View style={styles.footer} fixed>
       <Text>{generatedAt}</Text>
-      <Text render={({ pageNumber, totalPages }) => `Seite ${pageNumber} von ${totalPages}`} />
+      <PageNumber />
     </View>
   );
+}
+
+/**
+ * Platzhalter für „Seite x von y“. Die Zahl steht erst nach dem Umbruch fest,
+ * und eine Funktion lässt sich nicht an den Nebenfaden übergeben — WORKER
+ * setzt sie dort ein.
+ */
+function PageNumber() {
+  return null;
 }
 
 function journalHeadRow() {
@@ -309,6 +320,86 @@ function journalDataRow(row: JournalRow, index: number) {
       <Text style={styles.colAmount}>{formatPrice(row.amountRappen)}</Text>
     </View>
   );
+}
+
+/** Platz für Zeilen auf einer Journalseite in Punkt, nach Abzug von Tabellenkopf und Summe. */
+const ROWS_HEIGHT = 610;
+/** Überschrift und Einleitung auf der ersten Seite eines Abschnitts. */
+const TITLE_HEIGHT = 30;
+const INTRO_HEIGHT = 58;
+
+/** Geschätzte Höhe einer Zeile: lange Namen brechen um und brauchen eine zweite. */
+function rowHeight(row: JournalRow): number {
+  const lines = (text: string | null | undefined, perLine: number) =>
+    text ? Math.ceil(text.length / perLine) : 0;
+  const offer =
+    lines(row.lessonName, 28) * 11.5 +
+    lines(row.promotionLabel, 40) * 11 +
+    lines(row.reason, 40) * 11;
+  return 9.5 + Math.max(offer, lines(row.staffName, 21) * 11.5, 11.5);
+}
+
+/**
+ * Verteilt die Zeilen von Hand auf Seiten. Überliesse man den Umbruch dem
+ * PDF-Baustein, rechnete er für jede Seite den ganzen Rest neu durch: die
+ * Dauer stiege im Quadrat, ein volles Jahr brauchte Minuten. Reicht die
+ * Schätzung einmal nicht, bricht die Seite trotzdem sauber um.
+ */
+function splitIntoPages(rows: JournalRow[], firstPageExtra: number): JournalRow[][] {
+  const pages: JournalRow[][] = [];
+  let space = ROWS_HEIGHT - firstPageExtra;
+  let page: JournalRow[] = [];
+  for (const row of rows) {
+    const height = rowHeight(row);
+    if (height > space && page.length > 0) {
+      pages.push(page);
+      page = [];
+      space = ROWS_HEIGHT;
+    }
+    page.push(row);
+    space -= height;
+  }
+  if (page.length > 0) pages.push(page);
+  return pages;
+}
+
+function journalPages({
+  header,
+  title,
+  intro,
+  period,
+  rows,
+  totalLabel,
+  totalRappen,
+  generatedAt,
+}: {
+  header: string;
+  title: string;
+  intro?: string;
+  period: string;
+  rows: JournalRow[];
+  totalLabel: string;
+  totalRappen: number;
+  generatedAt: string;
+}) {
+  const pages = splitIntoPages(rows, TITLE_HEIGHT + (intro ? INTRO_HEIGHT : 0));
+  let index = 0;
+  return pages.map((pageRows, number) => (
+    <Page key={number} size="A4" style={styles.page} wrap>
+      <HeaderBand title={header} period={period} />
+      {number === 0 && <Text style={styles.sectionTitle}>{title}</Text>}
+      {number === 0 && intro && <Text style={styles.pageIntro}>{intro}</Text>}
+      {journalHeadRow()}
+      {pageRows.map((row) => journalDataRow(row, index++))}
+      {number === pages.length - 1 && (
+        <View style={styles.totalRow} wrap={false}>
+          <Text style={styles.totalLabel}>{totalLabel}</Text>
+          <Text style={styles.totalAmount}>{formatPrice(totalRappen)}</Text>
+        </View>
+      )}
+      <Footer generatedAt={generatedAt} />
+    </Page>
+  ));
 }
 
 function formatDayShort(day: string): string {
@@ -425,41 +516,120 @@ export async function renderAccountingPdf(
       </Page>
 
       {/* --- Journal, seitenweise mit wiederkehrender Kopfzeile ----------- */}
-      {report.rows.length > 0 && (
-        <Page size="A4" style={styles.page} wrap>
-          <HeaderBand title="Journal" period={period} />
-          <Text style={styles.sectionTitle}>Einzelne Termine</Text>
-          {journalHeadRow()}
-          {report.rows.map((row, index) => journalDataRow(row, index))}
-          <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>Summe</Text>
-            <Text style={styles.totalAmount}>{formatPrice(report.totalRappen)}</Text>
-          </View>
-          <Footer generatedAt={generatedAt} />
-        </Page>
-      )}
+      {journalPages({
+        header: "Journal",
+        title: "Einzelne Termine",
+        period,
+        rows: report.rows,
+        totalLabel: "Summe",
+        totalRappen: report.totalRappen,
+        generatedAt,
+      })}
 
       {/* --- Verrechenbare Ausfälle, eigene Seite -------------------------- */}
-      {report.chargeable.length > 0 && (
-        <Page size="A4" style={styles.page} wrap>
-          <HeaderBand title="Verrechenbare Ausfälle" period={period} />
-          <Text style={styles.sectionTitle}>Kurzfristige Absagen und nicht erschienen</Text>
-          <Text style={styles.pageIntro}>
-            Innert 24 Stunden vor Beginn von der Kundschaft abgesagt oder nicht erschienen und laut
-            AGB verrechenbar, im Umsatz auf Seite 1 aber nicht mitgezählt. Absagen durch die
-            Fahrschule und Absagen nach einer Verschiebung durch die Fahrschule stehen hier nicht.
-          </Text>
-          {journalHeadRow()}
-          {report.chargeable.map((row, index) => journalDataRow(row, index))}
-          <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>Summe verrechenbare Ausfälle</Text>
-            <Text style={styles.totalAmount}>{formatPrice(report.chargeableRappen)}</Text>
-          </View>
-          <Footer generatedAt={generatedAt} />
-        </Page>
-      )}
+      {journalPages({
+        header: "Verrechenbare Ausfälle",
+        title: "Kurzfristige Absagen und nicht erschienen",
+        intro:
+          "Innert 24 Stunden vor Beginn von der Kundschaft abgesagt oder nicht erschienen und laut " +
+          "AGB verrechenbar, im Umsatz auf Seite 1 aber nicht mitgezählt. Absagen durch die " +
+          "Fahrschule und Absagen nach einer Verschiebung durch die Fahrschule stehen hier nicht.",
+        period,
+        rows: report.chargeable,
+        totalLabel: "Summe verrechenbare Ausfälle",
+        totalRappen: report.chargeableRappen,
+        generatedAt,
+      })}
     </Document>
   );
 
-  return renderToBuffer(doc);
+  return renderInWorker(serialise(doc)[0]);
+}
+
+/** Ein PDF-Element ohne React-Hülle: nur so lässt es sich an den Nebenfaden übergeben. */
+type PdfNode = string | { type: string; props: Record<string, unknown>; children: PdfNode[] };
+
+function serialise(node: ReactNode): PdfNode[] {
+  if (node === null || node === undefined || typeof node === "boolean") return [];
+  if (typeof node === "string" || typeof node === "number") return [String(node)];
+  if (Array.isArray(node)) return node.flatMap(serialise);
+  const { type, props } = node as ReactElement<Record<string, unknown>>;
+  if (type === PageNumber) return [{ type: "TEXT", props: { pageNumber: true }, children: [] }];
+  if (typeof type === "function") {
+    return serialise((type as (props: unknown) => ReactNode)(props));
+  }
+  const { children, ...rest } = props;
+  return [{ type: type as string, props: rest, children: serialise(children as ReactNode) }];
+}
+
+/**
+ * Läuft im Nebenfaden. Als Text statt als eigene Datei, weil der Next-Build
+ * Dateien für Nebenfäden nicht zuverlässig in den ausgelieferten Container
+ * übernimmt. Die Pakete liegen dort in node_modules, weil diese Datei
+ * @react-pdf/renderer oben selbst importiert.
+ */
+const WORKER = `
+const { parentPort, workerData } = require("node:worker_threads");
+(async () => {
+  const { Font, renderToBuffer } = await import("@react-pdf/renderer");
+  const { createElement } = (await import("react")).default;
+  for (const [family, src] of Object.entries(workerData.fonts)) Font.register({ family, src });
+  const build = (node) => {
+    if (typeof node === "string") return node;
+    const { pageNumber, ...props } = node.props;
+    if (pageNumber) props.render = (page) => "Seite " + page.pageNumber + " von " + page.totalPages;
+    return createElement(node.type, props, ...node.children.map(build));
+  };
+  parentPort.postMessage(await renderToBuffer(build(workerData.root)));
+})();
+`;
+
+/**
+ * Obergrenze für einen Export. Gemessen: 7000 Termine brauchen rund 20 Sekunden
+ * und 800 MB Arbeitsspeicher zusätzlich; viel mehr passt nicht unter die Grenze
+ * des Containers (APP_MEM_LIMIT), und dann fiele die ganze Website aus. Kleinere
+ * Zeiträume und das CSV gehen immer.
+ */
+export const MAX_PDF_ROWS = 8000;
+const MAX_RENDER_MS = 120_000;
+
+/**
+ * Immer nur ein PDF aufs Mal: mehrere grosse zugleich sprengten den
+ * Arbeitsspeicher des Containers. Weitere warten, bis sie dran sind.
+ */
+let queue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Das PDF entsteht in einem eigenen Faden. Der Aufbau ist reine Rechenarbeit;
+ * im Hauptfaden stünde so lange die ganze Website still, auch für die
+ * Kundschaft.
+ */
+function renderInWorker(root: PdfNode): Promise<Buffer> {
+  const job = queue.then(
+    () =>
+      new Promise<Buffer>((resolve, reject) => {
+        const worker = new Worker(WORKER, {
+          eval: true,
+          workerData: {
+            root,
+            fonts: Object.fromEntries(
+              Object.entries(FONT_FILES).map(([family, file]) => [family, join(process.cwd(), file)]),
+            ),
+          },
+        });
+        const timer = setTimeout(() => {
+          reject(new Error("Das PDF brauchte zu lange und wurde abgebrochen."));
+          void worker.terminate();
+        }, MAX_RENDER_MS);
+        worker.once("message", (bytes: Uint8Array) => resolve(Buffer.from(bytes)));
+        worker.once("error", reject);
+        worker.once("exit", (code) => {
+          clearTimeout(timer);
+          // Nach einer Antwort ohne Wirkung; sonst hinge die Anfrage ewig.
+          reject(new Error(`Das PDF konnte nicht erstellt werden (Code ${code}).`));
+        });
+      }),
+  );
+  queue = job.catch(() => undefined);
+  return job;
 }

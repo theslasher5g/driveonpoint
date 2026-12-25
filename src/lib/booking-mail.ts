@@ -2,6 +2,7 @@ import "server-only";
 import { env } from "./env";
 import { buildInvite } from "./ics";
 import { escapeHtml, mailLayout, sendMail, type Mail } from "./mail";
+import { telHref } from "./phone";
 import { site } from "./site";
 import { formatDayLong, formatPrice, zurichDay, zurichTime, zurichToInstant } from "./time";
 
@@ -264,7 +265,7 @@ export async function sendNewBookingNotification(details: {
   <tr><td style="padding:10px 0;border-bottom:1px solid #D6D6D2;font-size:14px;color:#515052;">Name</td>
       <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;">${escapeHtml(details.customerName)}</td></tr>
   <tr><td style="padding:10px 0;border-bottom:1px solid #D6D6D2;font-size:14px;color:#515052;">Telefon</td>
-      <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;"><a href="tel:${escapeHtml(details.customerPhone)}">${escapeHtml(details.customerPhone)}</a></td></tr>
+      <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;"><a href="${escapeHtml(telHref(details.customerPhone))}">${escapeHtml(details.customerPhone)}</a></td></tr>
   <tr><td style="padding:10px 0;${details.customerNote ? "border-bottom:1px solid #D6D6D2;" : ""}font-size:14px;color:#515052;">Mail</td>
       <td style="padding:10px 0;${details.customerNote ? "border-bottom:1px solid #D6D6D2;" : ""}"><a href="mailto:${escapeHtml(details.customerEmail)}">${escapeHtml(details.customerEmail)}</a></td></tr>
   ${
@@ -525,7 +526,7 @@ ${rows}
   <tr><td style="padding:10px 0;border-bottom:1px solid #D6D6D2;font-size:14px;color:#515052;width:38%;">Name</td>
       <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;">${escapeHtml(details.customerName)}</td></tr>
   <tr><td style="padding:10px 0;border-bottom:1px solid #D6D6D2;font-size:14px;color:#515052;">Telefon</td>
-      <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;"><a href="tel:${escapeHtml(details.customerPhone)}">${escapeHtml(details.customerPhone)}</a></td></tr>
+      <td style="padding:10px 0;border-bottom:1px solid #D6D6D2;"><a href="${escapeHtml(telHref(details.customerPhone))}">${escapeHtml(details.customerPhone)}</a></td></tr>
   <tr><td style="padding:10px 0;${details.customerNote ? "border-bottom:1px solid #D6D6D2;" : ""}font-size:14px;color:#515052;">Mail</td>
       <td style="padding:10px 0;${details.customerNote ? "border-bottom:1px solid #D6D6D2;" : ""}"><a href="mailto:${escapeHtml(details.customerEmail)}">${escapeHtml(details.customerEmail)}</a></td></tr>
   ${

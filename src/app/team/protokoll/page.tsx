@@ -1,5 +1,6 @@
+import type { Metadata } from "next";
 import Link from "next/link";
-import { and, count, desc, gte, like, lte, or } from "drizzle-orm";
+import { and, count, desc, gte, like, lt, or } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
 import { ROLE_LABEL } from "@/lib/auth/permissions";
 import { db } from "@/lib/db";
@@ -17,7 +18,9 @@ import {
 
 export const dynamic = "force-dynamic";
 
-/** Menschenlesbare Beschriftung je Protokoll-Eintrag. Fehlt einer, wird der Rohwert gezeigt. */
+export const metadata: Metadata = { title: "Protokoll" };
+
+/** Menschenlesbare Beschriftung je Protokoll-Eintrag. Fehlt einer, hilft describeAction() aus. */
 const ACTION_LABELS: Record<string, string> = {
   "buchung.erstellt": "Online-Buchung eingegangen, wartet auf Bestätigung",
   "buchung.bestaetigt": "Online-Buchung per Mail bestätigt",
@@ -46,7 +49,8 @@ const ACTION_LABELS: Record<string, string> = {
   "anmeldung.mfa-angefordert": "Anmeldung — Bestätigungscode angefordert",
   "anmeldung.erfolgreich": "Anmeldung erfolgreich",
   "anmeldung.gesperrt": "Adresse wegen Fehlversuchen gesperrt",
-  "anmeldung.konto-unter-beschuss": "Konto wegen Fehlversuchen gesperrt",
+  "anmeldung.konto-unter-beschuss": "Viele Fehlversuche auf ein Konto, Anmeldung gebremst",
+  "anmeldung.mfa-code-falsch": "Falscher Bestätigungscode bei der Anmeldung",
   "anmeldung.mfa-gesperrt": "Bestätigungscode wegen Fehlversuchen gesperrt",
   "anmeldung.wiederherstellungscode-verwendet": "Anmeldung mit Wiederherstellungscode",
   "mitarbeiter.angelegt": "Konto angelegt",
@@ -61,13 +65,24 @@ const ACTION_LABELS: Record<string, string> = {
   "kalenderlink.erneuert": "Kalenderlink erneuert",
   "konto.mfa-eingerichtet": "MFA eingerichtet",
   "konto.mfa-deaktiviert": "MFA deaktiviert",
+  "konto.mfa-code-falsch": "Falscher Bestätigungscode unter „Mein Konto“",
+  "konto.mfa-gesperrt": "Bestätigungscode unter „Mein Konto“ wegen Fehlversuchen gesperrt",
+  "konto.browser-vergessen": "Gemerkte Browser vergessen",
   "konto.mfa-codes-erneuert": "Wiederherstellungscodes erneuert",
   abmeldung: "Abgemeldet",
-  "preis.geaendert": "Preis geändert",
+  "preis.geaendert": "Angebot oder Preis geändert",
   "aktion.erstellt": "Rabattaktion erstellt",
   "aktion.umgeschaltet": "Rabattaktion ein-/ausgeschaltet",
   "aktion.geloescht": "Rabattaktion gelöscht",
 };
+
+/** „konto.neue-sache“ → „Konto: neue sache“ — für Einträge ohne eigene Beschriftung. */
+function describeAction(action: string): string {
+  if (Object.hasOwn(ACTION_LABELS, action)) return ACTION_LABELS[action];
+  const [area, ...rest] = action.split(".");
+  const name = area.charAt(0).toUpperCase() + area.slice(1);
+  return rest.length > 0 ? `${name}: ${rest.join(" ").replaceAll("-", " ")}` : name;
+}
 
 const DETAIL_LABELS: Record<string, string> = {
   id: "Konto",
@@ -88,6 +103,13 @@ const DETAIL_LABELS: Record<string, string> = {
   referenzen: "Referenzen",
   anzahl: "Anzahl",
   preisRappen: "Preis",
+  preis: "Preis",
+  dauer: "Dauer (Min.)",
+  pause: "Pause (Min.)",
+  plaetze: "Plätze",
+  vorlauf: "Vorlauf (Std.)",
+  buchbar: "Online buchbar",
+  beschreibung: "Kurzbeschreibung",
   name: "Name",
   versuche: "Versuche",
   weg: "Weg",
@@ -170,10 +192,10 @@ export default async function ProtokollPage({ searchParams }: { searchParams: Pa
   const seite = Math.min(1000, Math.max(1, Number.parseInt(params.seite ?? "1", 10) || 1));
 
   const from = zurichToInstant(von, "00:00");
-  const until = zurichToInstant(bis, "23:59");
+  const until = zurichToInstant(addDays(bis, 1), "00:00");
   const where = and(
     gte(auditLog.occurredAt, from),
-    lte(auditLog.occurredAt, until),
+    lt(auditLog.occurredAt, until),
     art ? or(...KINDS[art].prefixes.map((prefix) => like(auditLog.action, `${prefix}%`))) : undefined,
   );
 
@@ -294,7 +316,7 @@ export default async function ProtokollPage({ searchParams }: { searchParams: Pa
                           <div className="min-w-0 text-fine">
                             <p>
                               <span className="font-bold">{row.actorLabel ?? "Unbekannt"}</span>{" "}
-                              <span className="text-slate">{ACTION_LABELS[row.action] ?? row.action}</span>
+                              <span className="text-slate">{describeAction(row.action)}</span>
                             </p>
                             {detail && <p className="text-[0.78rem] text-slate mt-0.5 break-words">{detail}</p>}
                           </div>

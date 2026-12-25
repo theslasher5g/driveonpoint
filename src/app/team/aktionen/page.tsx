@@ -1,3 +1,4 @@
+import type { Metadata } from "next";
 import { asc, desc, eq } from "drizzle-orm";
 import { requirePermission } from "@/lib/auth/guard";
 import { db } from "@/lib/db";
@@ -7,6 +8,8 @@ import { PromotionForm } from "@/components/promotion-form";
 import { PromotionRowActions } from "@/components/promotion-row-actions";
 
 export const dynamic = "force-dynamic";
+
+export const metadata: Metadata = { title: "Rabattaktionen" };
 
 export default async function AktionenPage() {
   await requirePermission("aktionen.verwalten");

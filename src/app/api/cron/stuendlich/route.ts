@@ -13,8 +13,8 @@ export const dynamic = "force-dynamic";
  * buchbar sind (ausgebucht oder ohne Zeiten).
  *
  * Wird von einem Cron-Eintrag auf dem Server aufgerufen (deploy/stuendlich.sh).
- * Die beiden Schritte laufen unabhängig: scheitert der Mailversand, wird
- * trotzdem aufgeräumt.
+ * Die Schritte laufen unabhängig: scheitert einer, laufen die anderen
+ * trotzdem; gemeldet wird der Lauf dann als fehlgeschlagen.
  */
 export async function POST(request: Request) {
   if (!isAuthorizedCron(request)) {
@@ -30,16 +30,14 @@ export async function POST(request: Request) {
   // schon wieder als buchbar zählen sollen.
   const [gaps] = await Promise.allSettled([alertOfferingGaps()]);
 
-  for (const outcome of [reminders, expired, waitlist, gaps]) {
-    if (outcome.status === "rejected") console.error("Stündlicher Lauf:", outcome.reason);
-  }
+  const failed = [reminders, expired, waitlist, gaps].filter((outcome) => outcome.status === "rejected");
+  for (const outcome of failed) console.error("Stündlicher Lauf:", outcome.reason);
 
-  const ok = reminders.status === "fulfilled" && expired.status === "fulfilled";
+  const ok = failed.length === 0;
   if (ok) {
     await markOk("stuendlich");
   } else {
-    const failed = [reminders, expired].find((outcome) => outcome.status === "rejected");
-    await markError("stuendlich", failed?.status === "rejected" ? failed.reason : "unbekannt");
+    await markError("stuendlich", failed[0].reason);
   }
   return Response.json(
     {

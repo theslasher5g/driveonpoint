@@ -1,5 +1,5 @@
 import "server-only";
-import { and, asc, eq, gte, lt } from "drizzle-orm";
+import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "./db";
 import { bookings, lessonTypes, staff } from "./db/schema";
 import { zurichDay, zurichTime, zurichToInstant } from "./time";
@@ -180,8 +180,13 @@ export async function accountingReport(year: number, month?: number): Promise<Ac
 
 /** In welchen Jahren überhaupt Termine liegen — für die Auswahl auf der Seite. */
 export async function bookedYears(): Promise<number[]> {
-  const rows = await db.select({ startsAt: bookings.startsAt }).from(bookings);
-  const years = new Set(rows.map((row) => Number(zurichDay(row.startsAt).slice(0, 4))));
+  // In Zürcher Zeit: ein Termin am 1. Januar um 00:15 liegt in UTC noch im alten Jahr.
+  const rows = await db
+    .selectDistinct({
+      year: sql<number>`extract(year from ${bookings.startsAt} at time zone 'Europe/Zurich')::int`,
+    })
+    .from(bookings);
+  const years = new Set(rows.map((row) => row.year));
   years.add(Number(zurichDay(new Date()).slice(0, 4)));
   return [...years].sort((a, b) => b - a);
 }

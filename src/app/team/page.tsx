@@ -1,6 +1,7 @@
+import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { and, asc, count, eq, gte, isNull, lte, or } from "drizzle-orm";
+import { and, asc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
 import { isConfirmed } from "@/lib/booking";
 import { PASSWORD_CHANGE_PAGE, requireUser } from "@/lib/auth/guard";
 import { can } from "@/lib/auth/permissions";
@@ -14,6 +15,8 @@ import {
   staffLessonTypes,
 } from "@/lib/db/schema";
 import { currentProblems, type Problem } from "@/lib/monitoring";
+import { telHref } from "@/lib/phone";
+import { site } from "@/lib/site";
 import {
   addDays,
   formatDayLong,
@@ -24,6 +27,9 @@ import {
 } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
+
+// absolute: die Vorlage aus dem Layout gilt nur für die Seiten darunter.
+export const metadata: Metadata = { title: { absolute: `Übersicht — Team ${site.name}` } };
 
 /**
  * Was bei einer Störung zu tun ist — die Meldung soll nicht nur sagen, was
@@ -50,19 +56,25 @@ export default async function TeamDashboard({
 
   // Dieselbe Bedingung für Liste und Zähler — die Liste ist begrenzt, damit
   // eine volle Woche die Seite nicht sprengt; gezählt wird trotzdem alles.
+  // Ein Kurs über zwei Tage zählt an beiden, auch wenn der erste schon vorbei ist.
+  const weekStart = zurichToInstant(today, "00:00");
+  const weekStop = zurichToInstant(weekEnd, "23:59");
+  const inWeek = (at: Date) => at >= weekStart && at <= weekStop;
+  const firstInWeek = and(gte(bookings.startsAt, weekStart), lte(bookings.startsAt, weekStop));
+  const secondInWeek = and(gte(bookings.secondStartsAt, weekStart), lte(bookings.secondStartsAt, weekStop));
   const weekFilter = and(
     isConfirmed(),
-    gte(bookings.startsAt, zurichToInstant(today, "00:00")),
-    lte(bookings.startsAt, zurichToInstant(weekEnd, "23:59")),
+    or(firstInWeek, secondInWeek),
     seesEveryone ? undefined : eq(bookings.staffId, user.id),
   );
 
-  const [upcoming, weekTotal, ownOfferings, coveredOfferingIds, courseDateIds] = await Promise.all([
+  const [rows, weekTotal, ownOfferings, coveredOfferingIds, courseDateIds] = await Promise.all([
     db
       .select({
         id: bookings.id,
         reference: bookings.reference,
         startsAt: bookings.startsAt,
+        secondStartsAt: bookings.secondStartsAt,
         status: bookings.status,
         customerName: bookings.customerName,
         customerPhone: bookings.customerPhone,
@@ -77,7 +89,9 @@ export default async function TeamDashboard({
       .orderBy(asc(bookings.startsAt))
       .limit(60),
     db
-      .select({ total: count() })
+      .select({
+        total: sql<number>`(count(*) filter (where ${firstInWeek}) + count(*) filter (where ${secondInWeek}))::int`,
+      })
       .from(bookings)
       .where(weekFilter)
       .then((rows) => rows[0]?.total ?? 0),
@@ -112,6 +126,14 @@ export default async function TeamDashboard({
       )
       .then((rows) => rows.map((row) => row.id)),
   ]);
+
+  const upcoming = rows
+    .flatMap((row) => [
+      { ...row, part: row.secondStartsAt ? 1 : null },
+      ...(row.secondStartsAt ? [{ ...row, startsAt: row.secondStartsAt, part: 2 }] : []),
+    ])
+    .filter((entry) => inWeek(entry.startsAt))
+    .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
 
   // Gedeckt ist ein Angebot durch eine Serie oder ein künftiges Datum —
   // bei Kursen wie bei Fahrstunden.
@@ -250,18 +272,20 @@ export default async function TeamDashboard({
                 <ul className="divide-y divide-rule">
                   {entries.map((entry) => (
                     <li
-                      key={entry.id}
+                      key={`${entry.id}-${entry.part}`}
                       className="px-5 py-3 grid gap-x-5 gap-y-0.5 grid-cols-[3.5rem_minmax(0,1fr)] sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] items-baseline"
                     >
                       <p className="nums font-bold">{zurichTime(entry.startsAt)}</p>
                       <div className="min-w-0">
                         <p className="font-semibold leading-snug">
                           {entry.customerName ?? "Angaben gelöscht"}
-                          <span className="font-normal text-slate"> {entry.lessonName ?? "Termin"}</span>
+                          <span className="font-normal text-slate"> {entry.lessonName ?? "Termin"}
+                            {entry.part && `, ${entry.part}. Kurstag`}
+                          </span>
                         </p>
                         {entry.customerPhone && (
                           <a
-                            href={`tel:${entry.customerPhone.replace(/\s+/g, "")}`}
+                            href={telHref(entry.customerPhone)}
                             className="nums text-fine text-slate hover:text-signal-ink"
                           >
                             {entry.customerPhone}

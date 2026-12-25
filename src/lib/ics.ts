@@ -36,6 +36,11 @@ function fold(line: string): string {
   return parts.join("\r\n ");
 }
 
+/** Auch die letzte Zeile endet mit CRLF (RFC 5545), sonst gilt sie strengen Programmen als abgeschnitten. */
+function finish(lines: string[]): string {
+  return lines.map((line) => `${fold(line)}\r\n`).join("");
+}
+
 function stamp(instant: Date): string {
   return `${instant.toISOString().replace(/[-:]/g, "").slice(0, 15)}Z`;
 }
@@ -97,7 +102,7 @@ export function buildCalendar(name: string, entries: CalendarEntry[]): string {
   for (const entry of entries) lines.push(...eventLines(entry));
 
   lines.push("END:VCALENDAR");
-  return lines.map(fold).join("\r\n");
+  return finish(lines);
 }
 
 /**
@@ -116,5 +121,5 @@ export function buildInvite(entries: CalendarEntry[]): string {
   ];
   for (const entry of entries) lines.push(...eventLines(entry));
   lines.push("END:VCALENDAR");
-  return lines.map(fold).join("\r\n");
+  return finish(lines);
 }

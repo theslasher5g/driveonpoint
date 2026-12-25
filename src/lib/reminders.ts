@@ -1,5 +1,5 @@
 import "server-only";
-import { and, eq, gt, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import { record } from "./audit";
 import { sendBookingReminder } from "./booking-mail";
 import { db } from "./db";
@@ -25,37 +25,22 @@ const HOUR = 60 * 60 * 1000;
 export async function sendDueReminders(): Promise<number> {
   const now = new Date();
 
-  // Erst beanspruchen, dann senden: überschneiden sich zwei Läufe, bekommt
-  // trotzdem jede Buchung höchstens eine Erinnerung.
-  const due = await db
-    .update(bookings)
-    .set({ reminderSentAt: now })
-    .where(
-      and(
-        eq(bookings.status, "bestaetigt"),
-        isNull(bookings.reminderSentAt),
-        isNull(bookings.anonymisedAt),
-        isNotNull(bookings.customerEmail),
-        gt(bookings.startsAt, new Date(now.getTime() + 24 * HOUR)),
-        lte(bookings.startsAt, new Date(now.getTime() + 30 * HOUR)),
-        lt(bookings.confirmedAt, new Date(now.getTime() - 12 * HOUR)),
-      ),
-    )
-    .returning({
-      id: bookings.id,
-      reference: bookings.reference,
-      cancelToken: bookings.cancelToken,
-      startsAt: bookings.startsAt,
-      endsAt: bookings.endsAt,
-      secondStartsAt: bookings.secondStartsAt,
-      secondEndsAt: bookings.secondEndsAt,
-      lessonTypeId: bookings.lessonTypeId,
-      customerName: bookings.customerName,
-      customerEmail: bookings.customerEmail,
-      movedBy: bookings.movedBy,
-    });
+  const due = and(
+    eq(bookings.status, "bestaetigt"),
+    isNull(bookings.reminderSentAt),
+    isNull(bookings.anonymisedAt),
+    isNotNull(bookings.customerEmail),
+    gt(bookings.startsAt, new Date(now.getTime() + 24 * HOUR)),
+    lte(bookings.startsAt, new Date(now.getTime() + 30 * HOUR)),
+    lt(bookings.confirmedAt, new Date(now.getTime() - 12 * HOUR)),
+  );
+  const waiting = await db
+    .select({ id: bookings.id })
+    .from(bookings)
+    .where(due)
+    .orderBy(asc(bookings.startsAt));
 
-  if (due.length === 0) return 0;
+  if (waiting.length === 0) return 0;
 
   const offerings = await db
     .select({
@@ -68,7 +53,31 @@ export async function sendDueReminders(): Promise<number> {
   const offeringById = new Map(offerings.map((offering) => [offering.id, offering]));
 
   let sent = 0;
-  for (const entry of due) {
+  for (const { id } of waiting) {
+    // Jede Buchung einzeln und erst unmittelbar vor dem Senden beanspruchen,
+    // mit denselben Bedingungen wie oben: überschneiden sich zwei Läufe,
+    // bekommt trotzdem jede höchstens eine Erinnerung, und wer inzwischen
+    // abgesagt hat, keine mehr. Alle auf einmal zu beanspruchen hiesse: nach
+    // einem Neustart mitten im Versand gingen die übrigen leer aus.
+    const claimedAt = new Date();
+    const [entry] = await db
+      .update(bookings)
+      .set({ reminderSentAt: claimedAt })
+      .where(and(eq(bookings.id, id), due))
+      .returning({
+        reference: bookings.reference,
+        cancelToken: bookings.cancelToken,
+        startsAt: bookings.startsAt,
+        endsAt: bookings.endsAt,
+        secondStartsAt: bookings.secondStartsAt,
+        secondEndsAt: bookings.secondEndsAt,
+        lessonTypeId: bookings.lessonTypeId,
+        customerName: bookings.customerName,
+        customerEmail: bookings.customerEmail,
+        movedBy: bookings.movedBy,
+      });
+    if (!entry) continue;
+
     const offering = entry.lessonTypeId ? offeringById.get(entry.lessonTypeId) : undefined;
     try {
       await sendBookingReminder({
@@ -98,7 +107,10 @@ export async function sendDueReminders(): Promise<number> {
       // Freigeben, damit der nächste Lauf es noch einmal versucht, solange
       // der Termin im Fenster liegt.
       console.error(`Erinnerung für ${entry.reference} konnte nicht versendet werden:`, error);
-      await db.update(bookings).set({ reminderSentAt: null }).where(eq(bookings.id, entry.id));
+      await db
+        .update(bookings)
+        .set({ reminderSentAt: null })
+        .where(and(eq(bookings.id, id), eq(bookings.reminderSentAt, claimedAt)));
     }
   }
 

@@ -1,9 +1,10 @@
 import "server-only";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { createHmac } from "node:crypto";
+import { and, eq, inArray, isNotNull, isNull, lte, min, sql } from "drizzle-orm";
 import { sendReviewRequest } from "./booking-mail";
 import { courseSession } from "./course-cancel";
 import { db } from "./db";
-import { bookings, lessonTypes } from "./db/schema";
+import { bookings, lessonTypes, reviewRequests } from "./db/schema";
 import { env } from "./env";
 
 /**
@@ -13,7 +14,9 @@ import { env } from "./env";
  *
  * Eine solche Mail ist Werbung (UWG Art. 3 Abs. 1 lit. o). Sie geht nur an
  * Kundschaft, die bei der Buchung das freiwillige Häkchen gesetzt hat, und
- * an jede Mailadresse höchstens einmal.
+ * an jede Mailadresse höchstens einmal — auch wenn der Aufräumlauf die
+ * Adresse in der Buchung längst gelöscht hat. Dafür steht in review_requests
+ * eine Prüfsumme der Adresse.
  */
 
 export type ReviewOutcome = {
@@ -57,6 +60,72 @@ export function reviewAskable(entry: {
   );
 }
 
+const normaliseEmail = (email: string) => email.trim().toLowerCase();
+
+/** Geschlüsselt wie hashIp(): bekannte Adressen lassen sich sonst einfach durchprobieren. */
+function emailHash(email: string): string {
+  return createHmac("sha256", env.sessionSecret).update(normaliseEmail(email)).digest("hex");
+}
+
+/**
+ * Beansprucht Adresse und Buchung, bevor die Mail hinausgeht. Der Eintrag in
+ * review_requests entscheidet: bei einem Doppelklick oder zwei Kursen mit
+ * derselben Adresse gelingt er nur einem Lauf. null: schon gefragt.
+ */
+async function claim(bookingId: string, email: string): Promise<Date | null> {
+  const requestedAt = new Date();
+  return db.transaction(async (tx) => {
+    const [first] = await tx
+      .insert(reviewRequests)
+      .values({ emailHash: emailHash(email), requestedAt })
+      .onConflictDoNothing()
+      .returning({ emailHash: reviewRequests.emailHash });
+    if (!first) return null;
+    const [booking] = await tx
+      .update(bookings)
+      .set({ reviewRequestedAt: requestedAt })
+      .where(and(eq(bookings.id, bookingId), isNull(bookings.reviewRequestedAt)))
+      .returning({ id: bookings.id });
+    return booking ? requestedAt : null;
+  });
+}
+
+/** Die Mail ging nicht hinaus: beides wieder freigeben, damit ein neuer Versuch möglich ist. */
+async function release(bookingId: string, email: string, requestedAt: Date): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(reviewRequests).where(eq(reviewRequests.emailHash, emailHash(email)));
+    await tx
+      .update(bookings)
+      .set({ reviewRequestedAt: null })
+      .where(and(eq(bookings.id, bookingId), eq(bookings.reviewRequestedAt, requestedAt)));
+  });
+}
+
+/**
+ * Vor dem Löschen der Kundendaten: Anfragen aus der Zeit vor review_requests
+ * stehen nur in der Buchung selbst. Ohne diesen Schritt wüsste nach dem
+ * Leeren der Adresse niemand mehr, dass schon gefragt wurde.
+ */
+export async function rememberReviewRequests(purgeUntil: Date): Promise<void> {
+  const rows = await db
+    .select({ email: bookings.customerEmail, requestedAt: min(bookings.reviewRequestedAt) })
+    .from(bookings)
+    .where(
+      and(
+        isNotNull(bookings.reviewRequestedAt),
+        isNotNull(bookings.customerEmail),
+        lte(bookings.purgeAfter, purgeUntil),
+      ),
+    )
+    .groupBy(bookings.customerEmail);
+  for (const row of rows) {
+    await db
+      .insert(reviewRequests)
+      .values({ emailHash: emailHash(row.email!), requestedAt: row.requestedAt! })
+      .onConflictDoNothing();
+  }
+}
+
 async function candidates(ids: string[]): Promise<Candidate[]> {
   if (ids.length === 0) return [];
   return db
@@ -90,26 +159,27 @@ export async function requestReviews(bookingIds: string[]): Promise<ReviewOutcom
 
   const rows = await candidates(bookingIds);
 
-  // Wer schon einmal gefragt wurde — über alle Buchungen derselben Adresse.
-  const emails = [...new Set(rows.map((row) => row.customerEmail?.trim().toLowerCase()).filter(Boolean))] as string[];
+  // Wer schon einmal gefragt wurde — über alle Buchungen derselben Adresse,
+  // für Anfragen von früher ohne Eintrag in review_requests.
+  const emails = [...new Set(rows.map((row) => row.customerEmail && normaliseEmail(row.customerEmail)).filter(Boolean))] as string[];
   const asked = new Set(
     emails.length === 0
       ? []
       : (
           await db
-            .select({ email: sql<string>`lower(${bookings.customerEmail})` })
+            .select({ email: sql<string>`lower(trim(${bookings.customerEmail}))` })
             .from(bookings)
             .where(
               and(
                 isNotNull(bookings.reviewRequestedAt),
-                inArray(sql`lower(${bookings.customerEmail})`, emails),
+                inArray(sql`lower(trim(${bookings.customerEmail}))`, emails),
               ),
             )
         ).map((row) => row.email),
   );
 
   for (const row of rows) {
-    const email = row.customerEmail?.trim().toLowerCase();
+    const email = row.customerEmail && normaliseEmail(row.customerEmail);
     if (row.status !== "bestaetigt" || row.startsAt.getTime() > Date.now() || row.noShowAt) {
       outcome.notEligible += 1;
       continue;
@@ -127,6 +197,12 @@ export async function requestReviews(bookingIds: string[]): Promise<ReviewOutcom
       continue;
     }
 
+    const requestedAt = await claim(row.id, email);
+    if (!requestedAt) {
+      outcome.alreadyAsked += 1;
+      continue;
+    }
+
     try {
       await sendReviewRequest({
         to: row.customerEmail!,
@@ -134,11 +210,10 @@ export async function requestReviews(bookingIds: string[]): Promise<ReviewOutcom
         lessonName: row.lessonName ?? "Termin",
         reviewUrl,
       });
-      await db.update(bookings).set({ reviewRequestedAt: new Date() }).where(eq(bookings.id, row.id));
-      asked.add(email);
       outcome.sent += 1;
     } catch (error) {
       console.error("Bewertungsanfrage konnte nicht versendet werden:", error);
+      await release(row.id, email, requestedAt);
       outcome.failed += 1;
     }
   }

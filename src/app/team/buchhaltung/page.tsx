@@ -1,10 +1,18 @@
+import type { Metadata } from "next";
+import Link from "next/link";
 import { accountingReport, bookedYears } from "@/lib/accounting";
 import { requirePermission } from "@/lib/auth/guard";
 import { formatPrice, monthName, todayInZurich } from "@/lib/time";
+import { PeriodForm } from "./period-form";
 
 export const dynamic = "force-dynamic";
 
-type Params = Promise<{ jahr?: string; monat?: string }>;
+export const metadata: Metadata = { title: "Buchhaltung" };
+
+/** Ein volles Jahr mit Tausenden Zeilen auf einer Seite wären mehrere Megabyte HTML. */
+const PAGE_SIZE = 100;
+
+type Params = Promise<{ jahr?: string; monat?: string; seite?: string }>;
 
 export default async function BuchhaltungPage({ searchParams }: { searchParams: Params }) {
   await requirePermission("buchhaltung.ansehen");
@@ -20,8 +28,14 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
   const report = await accountingReport(year, month);
   const label = month ? `${monthName(month)} ${year}` : String(year);
   const query = `jahr=${year}${month ? `&monat=${month}` : ""}`;
-  const csvHref = `/team/buchhaltung/export?${query}`;
-  const pdfHref = `/team/buchhaltung/export/pdf?${query}`;
+
+  // Nur die Liste ist auf Seiten verteilt; Summen und PDF/CSV umfassen immer
+  // den ganzen Zeitraum.
+  const pages = Math.max(1, Math.ceil(report.rows.length / PAGE_SIZE));
+  const seite = Math.min(pages, Math.max(1, Number.parseInt(params.seite ?? "1", 10) || 1));
+  const firstRow = (seite - 1) * PAGE_SIZE;
+  const shownRows = report.rows.slice(firstRow, firstRow + PAGE_SIZE);
+  const pageHref = (target: number) => `/team/buchhaltung?${query}&seite=${target}#termine`;
 
   return (
     <section className="shell py-10 md:py-14">
@@ -31,43 +45,9 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
           Auszüge für die Steuererklärung: Datum, Angebot, Betrag. Ohne Personendaten.
         </p>
 
-        {/* Zeitraum wählen */}
-        <form method="get" className="mt-8 flex flex-wrap items-end gap-4">
-          <div>
-            <label className="field-label" htmlFor="jahr">
-              Jahr
-            </label>
-            <select id="jahr" name="jahr" className="field nums h-[52px]" defaultValue={year}>
-              {years.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="field-label" htmlFor="monat">
-              Monat
-            </label>
-            <select id="monat" name="monat" className="field h-[52px]" defaultValue={month ?? ""}>
-              <option value="">Ganzes Jahr</option>
-              {Array.from({ length: 12 }, (_, index) => index + 1).map((entry) => (
-                <option key={entry} value={entry}>
-                  {monthName(entry)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <button type="submit" className="btn btn-outline h-[52px] sm:min-w-60">
-            Anzeigen
-          </button>
-          <a href={pdfHref} className="btn btn-primary h-[52px] sm:min-w-60" download>
-            Als PDF herunterladen
-          </a>
-          <a href={csvHref} className="btn btn-outline h-[52px] sm:min-w-60" download>
-            Als CSV herunterladen
-          </a>
-        </form>
+        {/* key: nach „Anzeigen“ oder einem Klick auf einen Monat zeigt die
+            Auswahl wieder, was unten steht. */}
+        <PeriodForm key={query} years={years} year={year} month={month} />
 
         {/* Kennzahlen */}
         <dl className="grid gap-px bg-deep/12 border border-deep/12 rounded-[var(--radius-surface)] overflow-hidden grid-cols-2 lg:grid-cols-4 mt-10">
@@ -165,35 +145,64 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
         </div>
 
         {/* Einzelne Termine */}
-        <div className="mt-12">
+        <div className="mt-12 scroll-mt-20" id="termine">
           <h2 className="text-section mb-4">
             Einzelne Termine{month ? ` — ${label}` : ""}
           </h2>
           {report.rows.length === 0 ? (
             <p className="text-slate">Keine erbrachten Termine im gewählten Zeitraum.</p>
           ) : (
-            <div className="surface bg-paper">
-              {report.rows.map((row) => (
-                <div
-                  key={row.reference}
-                  className="border-b border-deep/10 px-5 py-3 grid gap-x-5 gap-y-0.5 sm:grid-cols-[7rem_1fr_auto] items-baseline"
-                >
-                  <p className="nums text-fine">
-                    {row.day.slice(8)}.{row.day.slice(5, 7)}.{row.day.slice(0, 4)}
-                    <span className="text-slate"> {row.time}</span>
+            <>
+              {pages > 1 && (
+                <p className="text-fine text-slate mb-3">
+                  Termine <span className="nums">{firstRow + 1}–{firstRow + shownRows.length}</span> von{" "}
+                  <span className="nums">{report.rows.length}</span>. PDF und CSV enthalten alle.
+                </p>
+              )}
+              <div className="surface bg-paper">
+                {shownRows.map((row) => (
+                  <div
+                    key={row.reference}
+                    className="border-b border-deep/10 px-5 py-3 grid gap-x-5 gap-y-0.5 sm:grid-cols-[7rem_1fr_auto] items-baseline"
+                  >
+                    <p className="nums text-fine">
+                      {row.day.slice(8)}.{row.day.slice(5, 7)}.{row.day.slice(0, 4)}
+                      <span className="text-slate"> {row.time}</span>
+                    </p>
+                    <p className="text-fine min-w-0">
+                      <span className="font-semibold">{row.lessonName}</span>
+                      <span className="text-slate"> · {row.staffName}</span>
+                      <span className="nums text-slate"> · {row.reference}</span>
+                      {row.promotionLabel && (
+                        <span className="text-slate"> · {row.promotionLabel}</span>
+                      )}
+                    </p>
+                    <p className="nums font-bold sm:text-right">CHF {formatPrice(row.amountRappen)}</p>
+                  </div>
+                ))}
+              </div>
+              {pages > 1 && (
+                <nav aria-label="Seiten" className="mt-6 flex items-center justify-between gap-4">
+                  {seite > 1 ? (
+                    <Link href={pageHref(seite - 1)} className="btn btn-outline py-2 px-3.5 text-fine">
+                      Frühere
+                    </Link>
+                  ) : (
+                    <span />
+                  )}
+                  <p className="text-fine text-slate nums">
+                    Seite {seite} von {pages}
                   </p>
-                  <p className="text-fine min-w-0">
-                    <span className="font-semibold">{row.lessonName}</span>
-                    <span className="text-slate"> · {row.staffName}</span>
-                    <span className="nums text-slate"> · {row.reference}</span>
-                    {row.promotionLabel && (
-                      <span className="text-slate"> · {row.promotionLabel}</span>
-                    )}
-                  </p>
-                  <p className="nums font-bold sm:text-right">CHF {formatPrice(row.amountRappen)}</p>
-                </div>
-              ))}
-            </div>
+                  {seite < pages ? (
+                    <Link href={pageHref(seite + 1)} className="btn btn-outline py-2 px-3.5 text-fine">
+                      Spätere
+                    </Link>
+                  ) : (
+                    <span />
+                  )}
+                </nav>
+              )}
+            </>
           )}
         </div>
 
@@ -248,13 +257,13 @@ function Tile({
 }) {
   return (
     <div className="bg-paper p-5">
-      <p className="text-fine text-slate">{label}</p>
-      <p
+      <dt className="text-fine text-slate">{label}</dt>
+      <dd
         className={`nums font-display leading-none mt-2 ${strong ? "text-3xl font-bold text-signal-ink" : "text-2xl font-bold"}`}
       >
         {value}
-      </p>
-      {hint && <p className="text-[0.72rem] text-slate mt-1.5">{hint}</p>}
+      </dd>
+      {hint && <dd className="text-[0.72rem] text-slate mt-1.5">{hint}</dd>}
     </div>
   );
 }

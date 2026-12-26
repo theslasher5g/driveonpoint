@@ -2,6 +2,7 @@ import "server-only";
 import { and, asc, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "./db";
 import { bookings, lessonTypes, staff } from "./db/schema";
+import { paymentLabel } from "./payment-methods";
 import { zurichDay, zurichTime, zurichToInstant } from "./time";
 
 /**
@@ -26,6 +27,9 @@ export type JournalRow = {
   staffName: string;
   amountRappen: number;
   promotionLabel: string | null;
+  /** Tag, an dem die Zahlung erfasst wurde; null = offen. */
+  paidDay: string | null;
+  paymentMethod: string | null;
   /** Nur bei verrechenbaren Ausfällen: warum der Termin nicht stattfand. */
   reason?: "Absage unter 24 h" | "Absage unter 24 h, wer abgesagt hat ist unbekannt" | "Nicht erschienen";
 };
@@ -41,7 +45,7 @@ export type AccountingReport = {
    * Absagen innert 24 Stunden vor Beginn und Termine, zu denen niemand
    * erschienen ist. Laut AGB verrechenbar, aber nicht automatisch
    * verrechnet — deshalb getrennt und nicht im Umsatz enthalten. Absagen
-   * durch die Fahrschule zählen nicht dazu.
+   * durch die Fahrschule zählen nicht dazu, erlassene Beträge ebenso wenig.
    */
   chargeable: JournalRow[];
   chargeableRappen: number;
@@ -74,6 +78,9 @@ export async function accountingReport(year: number, month?: number): Promise<Ac
       cancelledBy: bookings.cancelledBy,
       movedBy: bookings.movedBy,
       noShowAt: bookings.noShowAt,
+      paidAt: bookings.paidAt,
+      paymentMethod: bookings.paymentMethod,
+      chargeWaivedAt: bookings.chargeWaivedAt,
       lessonName: lessonTypes.name,
       staffName: staff.name,
     })
@@ -108,10 +115,14 @@ export async function accountingReport(year: number, month?: number): Promise<Ac
       staffName: row.staffName ?? "Nicht mehr zugeordnet",
       amountRappen: row.amountRappen,
       promotionLabel: row.promotionLabel,
+      paidDay: row.paidAt ? zurichDay(row.paidAt) : null,
+      paymentMethod: paymentLabel(row.paymentMethod),
     };
 
     // Nie per Mail bestätigt — ist kein Termin zustande gekommen.
     if (row.status === "angefragt") continue;
+    // Erlassen: weder Umsatz noch verrechenbar.
+    if (row.chargeWaivedAt && (row.status === "abgesagt" || row.noShowAt)) continue;
 
     if (row.status === "abgesagt") {
       const late =

@@ -75,7 +75,11 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
 
         <p className="text-fine text-slate mt-6 max-w-[68ch]">
           Leistungsjournal, keine Zahlungsübersicht — gehört für die Steuererklärung mit den
-          tatsächlichen Zahlungseingängen abgeglichen. Belege zehn Jahre aufbewahren (Art. 958f
+          tatsächlichen Zahlungseingängen abgeglichen. Was noch fehlt, steht unter{" "}
+          <Link href="/team/zahlungen" className="font-semibold underline underline-offset-4">
+            Zahlungen
+          </Link>
+          . Belege zehn Jahre aufbewahren (Art. 958f
           OR); die Website selbst löscht Personendaten bereits nach 30 Tagen.
         </p>
 
@@ -176,6 +180,7 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
                       {row.promotionLabel && (
                         <span className="text-slate"> · {row.promotionLabel}</span>
                       )}
+                      <Paid row={row} />
                     </p>
                     <p className="nums font-bold sm:text-right">CHF {formatPrice(row.amountRappen)}</p>
                   </div>
@@ -213,7 +218,8 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
             <p className="text-slate text-fine mb-4 max-w-[62ch]">
               Innert 24 Stunden von der Kundschaft abgesagt oder nicht erschienen, laut AGB
               verrechenbar. Oben nicht mitgezählt. Absagen durch die Fahrschule und Absagen nach
-              einer Verschiebung durch die Fahrschule stehen hier nicht.
+              einer Verschiebung durch die Fahrschule stehen hier nicht, erlassene Beträge ebenso
+              wenig.
             </p>
             <div className="surface bg-paper">
               {report.chargeable.map((row) => (
@@ -230,6 +236,7 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
                     <span className="text-slate"> · {row.staffName}</span>
                     <span className="nums text-slate"> · {row.reference}</span>
                     {row.reason && <span className="text-slate"> · {row.reason}</span>}
+                    <Paid row={row} />
                   </p>
                   <p className="nums text-slate sm:text-right">
                     CHF {formatPrice(row.amountRappen)}
@@ -242,6 +249,11 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
       </div>
     </section>
   );
+}
+
+function Paid({ row }: { row: { paidDay: string | null; paymentMethod: string | null } }) {
+  if (!row.paidDay) return <span className="text-slate"> · offen</span>;
+  return <span className="text-success"> · bezahlt{row.paymentMethod && ` (${row.paymentMethod})`}</span>;
 }
 
 function Tile({

@@ -33,6 +33,8 @@ function toCsv(rows: JournalRow[], heading: string): string[] {
         row.staffName,
         formatPrice(row.amountRappen),
         row.promotionLabel ?? "",
+        row.paidDay ?? "",
+        row.paymentMethod ?? "",
         ...(row.reason ? [row.reason] : []),
       ]
         .map(csvCell)
@@ -66,9 +68,9 @@ export async function GET(request: Request) {
     `# DriveOnPoint — Leistungsjournal ${label}`,
     "# Erbrachte, nicht abgesagte Termine. Ohne Angaben zur Kundschaft.",
     "",
-    ...toCsv(report.rows, "Datum;Zeit;Referenz;Angebot;Fahrlehrerin;Betrag CHF;Aktion"),
+    ...toCsv(report.rows, "Datum;Zeit;Referenz;Angebot;Fahrlehrerin;Betrag CHF;Aktion;Bezahlt erfasst am;Zahlungsart"),
     "",
-    `Summe;;;;;${formatPrice(report.totalRappen)};`,
+    `Summe;;;;;${formatPrice(report.totalRappen)};;;`,
   ];
 
   if (report.chargeable.length > 0) {
@@ -77,9 +79,9 @@ export async function GET(request: Request) {
       "# Absagen der Kundschaft innert 24 Stunden vor Beginn und nicht erschienen —",
       "# laut AGB verrechenbar, oben nicht mitgezählt. Absagen durch die",
       "# Fahrschule und Absagen nach einer Verschiebung durch die Fahrschule",
-      "# stehen hier nicht.",
-      ...toCsv(report.chargeable, "Datum;Zeit;Referenz;Angebot;Fahrlehrerin;Betrag CHF;Aktion;Grund"),
-      `Summe verrechenbare Ausfälle;;;;;${formatPrice(report.chargeableRappen)};;`,
+      "# stehen hier nicht, erlassene Beträge ebenso wenig.",
+      ...toCsv(report.chargeable, "Datum;Zeit;Referenz;Angebot;Fahrlehrerin;Betrag CHF;Aktion;Bezahlt erfasst am;Zahlungsart;Grund"),
+      `Summe verrechenbare Ausfälle;;;;;${formatPrice(report.chargeableRappen)};;;;`,
     );
   }
 

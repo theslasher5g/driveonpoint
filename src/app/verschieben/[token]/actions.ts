@@ -6,6 +6,7 @@ import { record } from "@/lib/audit";
 import { moveBooking } from "@/lib/booking";
 import { sendRescheduleConfirmation, sendRescheduleNotification } from "@/lib/booking-mail";
 import { db } from "@/lib/db";
+import { notifyStaff } from "@/lib/staff-notify";
 import { staff } from "@/lib/db/schema";
 import { env } from "@/lib/env";
 import { isDayParam, isTimeParam, isLinkToken } from "@/lib/form-input";
@@ -105,6 +106,30 @@ export async function selfRescheduleAction(
     });
   } catch (error) {
     console.error("Meldung zum Verschieben konnte nicht versendet werden:", error);
+  }
+
+  const notice = {
+    lessonName: booking.lessonType.name,
+    customerName: booking.customerName,
+    ...(booking.lessonType.capacity > 1 ? { parts: slot.parts } : {}),
+  };
+  if (staffId === booking.staffId) {
+    await notifyStaff(staffId, {
+      kind: "verschoben",
+      ...notice,
+      startsAt: [slot.startsAt],
+      previousStartsAt: booking.startsAt,
+    });
+  } else {
+    // Zur neuen Zeit übernimmt jemand anders: für die eine Person fällt der
+    // Termin weg, für die andere kommt er dazu.
+    await notifyStaff(booking.staffId, {
+      kind: "abgesagt",
+      lessonName: notice.lessonName,
+      customerName: notice.customerName,
+      startsAt: [booking.startsAt],
+    });
+    await notifyStaff(staffId, { kind: "neu", ...notice, startsAt: [slot.startsAt] });
   }
 
   redirect(`/verschieben/${token}?verschoben=1`);

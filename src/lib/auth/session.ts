@@ -74,7 +74,7 @@ export async function createSession(
 
 export type SessionUser = Pick<
   Staff,
-  "id" | "email" | "name" | "role" | "mustChangePassword" | "calendarToken" | "totpEnabled"
+  "id" | "email" | "name" | "role" | "mustChangePassword" | "calendarToken" | "totpEnabled" | "bookingMails"
 >;
 
 export async function currentUser(): Promise<SessionUser | null> {
@@ -91,6 +91,7 @@ export async function currentUser(): Promise<SessionUser | null> {
       mustChangePassword: staff.mustChangePassword,
       calendarToken: staff.calendarToken,
       totpEnabled: staff.totpEnabled,
+      bookingMails: staff.bookingMails,
       active: staff.active,
     })
     .from(staffSessions)

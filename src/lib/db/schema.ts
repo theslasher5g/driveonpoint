@@ -56,6 +56,9 @@ export const staff = pgTable(
       { hash: string; usedAt: string | null }[]
     >(),
 
+    // Kurze Mail bei neuen, verschobenen und abgesagten Terminen (staff-notify.ts).
+    bookingMails: boolean("booking_mails").notNull().default(true),
+
     // Erlaubt das Abonnieren des eigenen Kalenders in Google/Apple Kalender.
     calendarToken: text("calendar_token").notNull(),
     // Welche Lektionsarten diese Person überhaupt geben kann.

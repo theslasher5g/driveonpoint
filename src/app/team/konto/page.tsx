@@ -6,7 +6,7 @@ import { env } from "@/lib/env";
 import { CalendarSubscription } from "@/components/calendar-subscription";
 import { ChangePasswordForm } from "@/components/change-password-form";
 import { MfaSetup } from "@/components/mfa-setup";
-import { forgetBrowsersAction } from "./actions";
+import { forgetBrowsersAction, setBookingMailsAction } from "./actions";
 
 export const dynamic = "force-dynamic";
 
@@ -65,6 +65,21 @@ export default async function KontoPage({
                 </button>
               </form>
             )}
+          </div>
+
+          <div className="surface bg-paper p-6 md:p-7 lg:col-span-2">
+            <h2 className="font-display text-xl font-bold mb-5">Mails zu deinen Terminen</h2>
+            <p className="text-slate max-w-[62ch]">
+              {user.bookingMails ? "Du bekommst" : "Du bekommst im Moment keine Mails. Schalte sie ein, und du bekommst"}{" "}
+              eine kurze Mail an {user.email}, wenn jemand bei dir bucht, absagt oder verschiebt. Darin stehen
+              nur Vorname und Zeit.
+            </p>
+            <form action={setBookingMailsAction} className="mt-4">
+              <input type="hidden" name="an" value={user.bookingMails ? "nein" : "ja"} />
+              <button type="submit" className="btn btn-outline py-2.5 px-4 text-fine">
+                {user.bookingMails ? "Mails ausschalten" : "Mails einschalten"}
+              </button>
+            </form>
           </div>
 
           <div className="surface bg-paper p-6 md:p-7 lg:col-span-2">

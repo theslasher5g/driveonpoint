@@ -321,3 +321,11 @@ export async function regenerateRecoveryCodesAction(
 
   return { codes: plain };
 }
+
+/** Mails bei Änderungen im eigenen Kalender ein- oder ausschalten. */
+export async function setBookingMailsAction(formData: FormData): Promise<void> {
+  const user = await requireUser();
+  const on = formData.get("an") === "ja";
+  await db.update(staff).set({ bookingMails: on, updatedAt: new Date() }).where(eq(staff.id, user.id));
+  revalidatePath("/team/konto");
+}

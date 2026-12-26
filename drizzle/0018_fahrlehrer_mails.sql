@@ -1,0 +1,1 @@
+ALTER TABLE "staff" ADD COLUMN "booking_mails" boolean DEFAULT true NOT NULL;

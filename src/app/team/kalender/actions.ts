@@ -1,21 +1,23 @@
 "use server";
 
-import { and, eq, ne } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { record } from "@/lib/audit";
 import { assertPermission } from "@/lib/auth/guard";
 import { can } from "@/lib/auth/permissions";
 import { findSlots, moveBooking } from "@/lib/booking";
-import { sendRescheduleConfirmation, sendStaffCancellation } from "@/lib/booking-mail";
+import { sendRescheduleConfirmation } from "@/lib/booking-mail";
+import { cancelBookingByStaff } from "@/lib/staff-cancel";
 import { cancelCourseSession } from "@/lib/course-cancel";
 import { moveCourseSession } from "@/lib/course-move";
 import { requestCourseReviews, requestReviews } from "@/lib/reviews";
 import { notifyWaitlist, removeFromWaitlist } from "@/lib/waitlist";
 import { db } from "@/lib/db";
+import { courseStaffIds, notifyStaff } from "@/lib/staff-notify";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { env } from "@/lib/env";
-import { isCalendarDay, isClockTime, zurichDay, zurichTime } from "@/lib/time";
+import { isCalendarDay, isClockTime, zurichDay, zurichTime, zurichToInstant } from "@/lib/time";
 
 /**
  * Zurück zur Ansicht, aus der die Aktion kam (Monat oder Woche, gefilterte
@@ -45,74 +47,17 @@ export async function cancelByStaffAction(formData: FormData): Promise<void> {
   const id = String(formData.get("id") ?? "");
   if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("Ungültiger Termin.");
 
-  const [entry] = await db
-    .select({
-      reference: bookings.reference,
-      startsAt: bookings.startsAt,
-      customerName: bookings.customerName,
-      customerEmail: bookings.customerEmail,
-      lessonName: lessonTypes.name,
-      lessonSlug: lessonTypes.slug,
-      lessonTypeId: bookings.lessonTypeId,
-      status: bookings.status,
-    })
-    .from(bookings)
-    .leftJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
-    .where(eq(bookings.id, id))
-    .limit(1);
-
-  if (!entry) return;
-  if (entry.status === "abgesagt") {
-    redirect(calendarUrl(formData, { abgesagt: entry.reference, mail: "schon" }));
-  }
-
-  const now = new Date();
-  // Nur wenn er noch steht: hat die Kundschaft im selben Moment selbst
-  // abgesagt, bleibt das ihre Absage, und es geht keine zweite Mail raus.
-  const changed = await db
-    .update(bookings)
-    .set({ status: "abgesagt", cancelledAt: now, cancelledBy: "fahrschule", updatedAt: now })
-    .where(and(eq(bookings.id, id), ne(bookings.status, "abgesagt")))
-    // Beginn aus der geänderten Zeile: wurde er eben noch verschoben,
-    // nennt die Mail die Zeit, die wirklich abgesagt ist.
-    .returning({ startsAt: bookings.startsAt });
-  if (changed.length === 0) {
-    redirect(calendarUrl(formData, { abgesagt: entry.reference, mail: "schon" }));
-  }
-  const { startsAt } = changed[0];
-  // Nachträglich aufgeräumt: "Dein Termin ist abgesagt" zu einer Stunde von
-  // gestern verwirrt nur, und auf der Warteliste ist auch niemand mehr.
-  const over = startsAt.getTime() <= now.getTime();
-
-  // Ein Platz im Kurs ist frei — die Warteliste erfährt es.
-  await notifyWaitlist(entry.lessonTypeId, startsAt);
-
-  await record("buchung.abgesagt-intern", { id: user.id, label: user.name }, {
-    referenz: entry.reference,
-    ...(over ? { nachtraeglich: "ja" } : {}),
-  });
-
-  let mail = over ? "vorbei" : "keine";
-  if (entry.customerEmail && !over) {
-    try {
-      await sendStaffCancellation({
-        to: entry.customerEmail,
-        name: entry.customerName ?? "",
-        reference: entry.reference,
-        lessonName: entry.lessonName ?? "Termin",
-        slug: entry.lessonSlug,
-        startsAt,
-      });
-      mail = "ja";
-    } catch (error) {
-      mail = "fehler";
-      console.error("Absagemail konnte nicht versendet werden:", error);
-    }
-  }
+  const result = await cancelBookingByStaff(id, user);
+  if (!result) return;
 
   revalidatePath("/team/kalender");
   revalidatePath("/team");
-  redirect(calendarUrl(formData, { abgesagt: entry.reference, mail }));
+  redirect(
+    calendarUrl(formData, {
+      abgesagt: result.reference,
+      mail: result.outcome === "schon" ? "schon" : result.mail,
+    }),
+  );
 }
 
 /**
@@ -152,7 +97,9 @@ export async function toggleNoShowAction(formData: FormData): Promise<void> {
   const now = new Date();
   await db
     .update(bookings)
-    .set({ noShowAt: entry.noShowAt ? null : now, updatedAt: now })
+    // Ein früheres "Betrag erlassen" galt dem Nichterscheinen, nicht dem
+    // Termin: wird die Markierung zurückgenommen, gilt es auch nicht mehr.
+    .set({ noShowAt: entry.noShowAt ? null : now, chargeWaivedAt: null, updatedAt: now })
     .where(eq(bookings.id, id));
 
   await record(
@@ -161,8 +108,10 @@ export async function toggleNoShowAction(formData: FormData): Promise<void> {
     { referenz: entry.reference },
   );
 
+  revalidatePath("/team");
   revalidatePath("/team/kalender");
   revalidatePath("/team/buchhaltung");
+  revalidatePath("/team/zahlungen");
 }
 
 export type RescheduleState = { error?: string };
@@ -289,6 +238,19 @@ export async function rescheduleBookingAction(
     }
   }
 
+  await notifyStaff(
+    entry.staffId,
+    {
+      kind: "verschoben",
+      lessonName: lessonType.name,
+      customerName: entry.customerName,
+      startsAt: [slot.startsAt],
+      previousStartsAt: entry.startsAt,
+      ...(lessonType.capacity > 1 ? { parts: slot.parts } : {}),
+    },
+    user.id,
+  );
+
   revalidatePath("/team/kalender");
   revalidatePath("/team");
   redirect(
@@ -332,6 +294,7 @@ export async function cancelCourseAction(
     return { error: "Der Kurs hat schon begonnen und lässt sich nicht mehr absagen." };
   }
 
+  const teachers = await courseStaffIds(entry.lessonTypeId, entry.startsAt);
   const result = await cancelCourseSession({
     lessonTypeId: entry.lessonTypeId,
     startsAt: entry.startsAt,
@@ -345,6 +308,13 @@ export async function cancelCourseAction(
     referenzen: result.cancelled,
     warteliste: result.waitlist,
   });
+  for (const teacher of teachers) {
+    await notifyStaff(
+      teacher,
+      { kind: "abgesagt", lessonName: entry.lessonName, customerName: null, startsAt: [entry.startsAt] },
+      user.id,
+    );
+  }
 
   revalidatePath("/team/kalender");
   revalidatePath("/team");
@@ -393,6 +363,7 @@ export async function moveCourseAction(
     return { error: "Der Kurs hat schon begonnen und lässt sich nicht mehr verschieben." };
   }
 
+  const teachers = await courseStaffIds(entry.lessonTypeId, entry.startsAt);
   const result = await moveCourseSession({
     lessonTypeId: entry.lessonTypeId,
     startsAt: entry.startsAt,
@@ -409,6 +380,19 @@ export async function moveCourseAction(
     referenzen: result.moved,
     warteliste: result.waitlist,
   });
+  for (const teacher of teachers) {
+    await notifyStaff(
+      teacher,
+      {
+        kind: "verschoben",
+        lessonName: entry.lessonName,
+        customerName: null,
+        startsAt: [zurichToInstant(tag, zeit)],
+        previousStartsAt: entry.startsAt,
+      },
+      user.id,
+    );
+  }
 
   revalidatePath("/team/kalender");
   revalidatePath("/team");

@@ -25,6 +25,7 @@ import {
   staffRole,
 } from "@/lib/db/schema";
 import { clearBucket } from "@/lib/rate-limit";
+import { notifyStaff } from "@/lib/staff-notify";
 import { lockStaff, type Executor, type Tx } from "@/lib/staff-lock";
 import { zurichDay, zurichTime, zurichToInstant } from "@/lib/time";
 
@@ -498,9 +499,20 @@ async function handOver(session: Session, fromStaffId: string): Promise<number> 
         .update(bookings)
         .set({ staffId: candidate.id, updatedAt: new Date() })
         .where(stillInSession(session, fromStaffId))
-        .returning({ id: bookings.id });
+        .returning({ id: bookings.id, customerName: bookings.customerName });
     });
-    if (moved) return moved.length;
+    if (!moved) continue;
+    if (moved.length > 0) {
+      const isCourse = session.lessonType.capacity > 1;
+      await notifyStaff(candidate.id, {
+        kind: "uebernommen",
+        lessonName: session.lessonType.name,
+        customerName: isCourse ? null : moved[0].customerName,
+        startsAt: [session.startsAt],
+        ...(isCourse ? { participants: moved.length, parts: session.parts } : {}),
+      });
+    }
+    return moved.length;
   }
   return 0;
 }

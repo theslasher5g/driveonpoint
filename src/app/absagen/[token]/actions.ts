@@ -8,6 +8,7 @@ import { sendCancellationNotification } from "@/lib/booking-mail";
 import { db } from "@/lib/db";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { isLinkToken } from "@/lib/form-input";
+import { notifyStaff } from "@/lib/staff-notify";
 import { consume } from "@/lib/rate-limit";
 import { clientIp } from "@/lib/request";
 import { notifyWaitlist } from "@/lib/waitlist";
@@ -78,6 +79,7 @@ async function cancel(token: string) {
       customerName: bookings.customerName,
       customerPhone: bookings.customerPhone,
       movedBy: bookings.movedBy,
+      staffId: bookings.staffId,
     });
 
   return cancelled ? { ...cancelled, at: now } : null;
@@ -101,6 +103,12 @@ async function announce(cancelled: NonNullable<Awaited<ReturnType<typeof cancel>
           .limit(1)
       : [];
 
+    await notifyStaff(cancelled.staffId, {
+      kind: "abgesagt",
+      lessonName: offering?.name ?? "Termin",
+      customerName: cancelled.customerName,
+      startsAt: [cancelled.startsAt],
+    });
     await sendCancellationNotification({
       reference: cancelled.reference,
       lessonName: offering?.name ?? "Termin",

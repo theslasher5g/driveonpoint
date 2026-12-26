@@ -127,6 +127,13 @@
       "when": 1798218606996,
       "tag": "0017_mehrere_kurstage",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798243230582,
+      "tag": "0018_fahrlehrer_mails",
+      "breakpoints": true
     }
   ]
 }

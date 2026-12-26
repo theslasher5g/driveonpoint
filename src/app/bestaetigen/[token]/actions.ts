@@ -12,6 +12,7 @@ import {
   sendNewBookingsNotification,
 } from "@/lib/booking-mail";
 import { db } from "@/lib/db";
+import { notifyStaff } from "@/lib/staff-notify";
 import { bookings, lessonTypes } from "@/lib/db/schema";
 import { isLinkToken } from "@/lib/form-input";
 import { consume } from "@/lib/rate-limit";
@@ -81,6 +82,7 @@ async function confirm(token: string) {
       cancelToken: bookings.cancelToken,
       ...bookingTimes,
       lessonTypeId: bookings.lessonTypeId,
+      staffId: bookings.staffId,
       priceRappen: bookings.priceRappen,
       customerName: bookings.customerName,
       customerEmail: bookings.customerEmail,
@@ -175,6 +177,18 @@ async function announce(confirmed: Awaited<ReturnType<typeof confirm>>): Promise
     }
   } catch (error) {
     console.error("Benachrichtigung ans Postfach konnte nicht versendet werden:", error);
+  }
+
+  // Eine Serie kann auf mehrere Personen verteilt sein: je eine Mail.
+  for (const staffId of new Set(confirmed.map((entry) => entry.staffId))) {
+    const own = confirmed.filter((entry) => entry.staffId === staffId);
+    await notifyStaff(staffId, {
+      kind: "neu",
+      lessonName,
+      customerName: first.customerName,
+      startsAt: own.map((entry) => entry.startsAt),
+      ...(capacity > 1 ? { parts: bookingParts(own[0]) } : {}),
+    });
   }
 
   return appointments.map((entry) => entry.reference);

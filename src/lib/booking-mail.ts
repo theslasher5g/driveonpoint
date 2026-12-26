@@ -5,7 +5,7 @@ import { buildInvite } from "./ics";
 import { escapeHtml, mailLayout, sendMail, type Mail } from "./mail";
 import { telHref } from "./phone";
 import { site } from "./site";
-import { formatDayLong, formatPrice, zurichDay, zurichTime, zurichToInstant } from "./time";
+import { formatDayLong, formatDayShort, formatPrice, zurichDay, zurichTime, zurichToInstant } from "./time";
 
 /**
  * Fahrstunden und Schnupperstunden werden abgeholt: die Fahrlehrperson ruft
@@ -1123,4 +1123,75 @@ export async function sendReviewRequest(details: {
   );
 
   await sendMail({ to: details.to, subject: `Wie war es bei ${site.name}?`, text, html });
+}
+
+/** Eine Änderung im Kalender einer Fahrlehrperson. */
+export type StaffNotice = {
+  kind: "neu" | "abgesagt" | "verschoben" | "uebernommen" | "abgegeben";
+  lessonName: string;
+  /** Voller Name; in die Mail kommt nur der Vorname. Null bei einem ganzen Kurs. */
+  customerName: string | null;
+  /** Bei einem ganzen Kurs: wie viele angemeldet sind. */
+  participants?: number;
+  /** Beginn, bei "verschoben" der neue. Mehrere bei einer Serie. */
+  startsAt: Date[];
+  previousStartsAt?: Date;
+} & CourseParts;
+
+const NOTICE_HEADING: Record<StaffNotice["kind"], string> = {
+  neu: "Neuer Termin",
+  abgesagt: "Termin abgesagt",
+  verschoben: "Termin verschoben",
+  uebernommen: "Du übernimmst einen Termin",
+  abgegeben: "Ein Termin ist bei jemand anderem",
+};
+
+/**
+ * Kurze Meldung an die Fahrlehrperson. Nur Vorname und Zeit: diese Mails
+ * landen oft in einem privaten Postfach und bleiben dort liegen, lange
+ * nachdem die Angaben in der Buchung gelöscht sind. Den Rest zeigt der
+ * Kalender hinter der Anmeldung.
+ */
+export async function sendStaffNotice(to: string, notice: StaffNotice): Promise<void> {
+  const heading = NOTICE_HEADING[notice.kind];
+  const first = notice.customerName?.trim().split(/\s+/)[0];
+  const who = first
+    ? `${notice.lessonName} mit ${first}`
+    : notice.participants
+      ? `${notice.lessonName}, ${notice.participants} ${notice.participants === 1 ? "Anmeldung" : "Anmeldungen"}`
+      : notice.lessonName;
+  const at = (date: Date) => `${formatDayLong(zurichDay(date))}, ${zurichTime(date)} Uhr`;
+  const when = notice.startsAt.length === 1 ? whenLines(notice.startsAt[0], notice) : notice.startsAt.map(at);
+  const url = `${env.appUrl}/team/kalender?ansicht=woche&woche=${zurichDay(notice.startsAt[0])}`;
+
+  const text = [
+    who,
+    ...when,
+    ...(notice.previousStartsAt ? [`Bisher: ${at(notice.previousStartsAt)}`] : []),
+    "",
+    "Alle Angaben stehen im Kalender:",
+    url,
+    "",
+    "Diese Mails kannst du unter «Mein Konto» abschalten.",
+  ].join("\n");
+
+  const html = mailLayout(
+    heading,
+    `<p style="margin:0 0 6px;font-weight:700;">${escapeHtml(who)}</p>
+<p style="margin:0 0 20px;">${when.map(escapeHtml).join("<br>")}${
+      notice.previousStartsAt
+        ? `<br><span style="color:#515052;font-size:14px;">Bisher: ${escapeHtml(at(notice.previousStartsAt))}</span>`
+        : ""
+    }</p>
+<p style="margin:0 0 20px;"><a href="${escapeHtml(url)}" style="display:inline-block;background:#FF312E;color:#000103;text-decoration:none;font-weight:700;padding:13px 22px;">Im Kalender ansehen</a></p>
+<p style="margin:0;color:#515052;font-size:14px;">Diese Mails kannst du unter «Mein Konto» abschalten.</p>`,
+  );
+
+  const start = notice.startsAt[0];
+  await sendMail({
+    to,
+    subject: `${heading}: ${formatDayShort(zurichDay(start))}, ${zurichTime(start)} Uhr`,
+    text,
+    html,
+  });
 }

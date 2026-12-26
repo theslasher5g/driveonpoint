@@ -21,7 +21,8 @@ import {
 import { env } from "@/lib/env";
 import { phoneNumber } from "@/lib/form-input";
 import { rawPhoneFrom } from "@/lib/phone";
-import { addDays, isCalendarDay, isClockTime } from "@/lib/time";
+import { notifyStaff } from "@/lib/staff-notify";
+import { addDays, isCalendarDay, isClockTime, zurichToInstant } from "@/lib/time";
 import { removeFromWaitlist } from "@/lib/waitlist";
 
 export type ManualBookingState = {
@@ -209,6 +210,18 @@ async function createManualBooking(
       console.error("Bestätigungsmail konnte nicht versendet werden:", error);
     }
   }
+
+  await notifyStaff(
+    input.person,
+    {
+      kind: "neu",
+      lessonName: lessonType.name,
+      customerName: input.name,
+      startsAt: booked.map((entry) => zurichToInstant(entry.day, entry.time)),
+      ...(lessonType.capacity > 1 && firstSlot ? { parts: firstSlot.parts } : {}),
+    },
+    staffUser.id,
+  );
 
   // Ausdrücklich in die Wochenansicht: dort steht der neue Termin mit allen
   // Angaben. Ohne `ansicht` landet man im Monat, der den Tag nicht anspringt.

@@ -333,6 +333,8 @@ export async function sessionBlocker(
     /** Der Kurstermin selbst (beim Umzug der bisherige) ist kein Hindernis. */
     ownSession: { day: string; time: string };
     ownBookingIds: string[];
+    /** Einzellektionen teilen sich keine Zeit und brauchen auch untereinander die Pause. */
+    group?: boolean;
   },
   executor: Executor = db,
 ): Promise<string | null> {
@@ -370,7 +372,7 @@ export async function sessionBlocker(
     // Anmeldungen zu einem anderen Termin desselben Kurses teilen sich keine
     // Pause (wie in findSlots); alles andere braucht die grössere der beiden.
     const pause =
-      row.lessonTypeId === input.lessonTypeId ? 0 : Math.max(input.bufferMinutes, row.bufferMinutes ?? 0);
+      input.group !== false && row.lessonTypeId === input.lessonTypeId ? 0 : Math.max(input.bufferMinutes, row.bufferMinutes ?? 0);
     const hit = bookingParts(row).find((part) => inTheWay(part, pause));
     if (hit) {
       return `${who} hat zu dieser Zeit schon einen Termin (${row.lessonName ?? "Termin"}, ${hit.day === input.parts[0].day ? "" : `${formatDayShort(hit.day)}, `}${hit.time} Uhr).`;

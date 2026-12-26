@@ -159,6 +159,8 @@ export type AvailabilityState = {
   ok?: string;
   /** Eingetragen, aber in der Abwesenheit liegen schon gebuchte Termine. */
   conflicts?: AbsenceConflict[];
+  /** Seite, auf der sich alle Konflikte auf einmal lösen lassen. */
+  resolveHref?: string;
   /** Kurstermin eingetragen, aber (noch) nicht buchbar: was im Weg ist. */
   blocked?: string[];
 };
@@ -546,6 +548,10 @@ export async function addExceptionAction(
       (parsed.data.art === "frei" ? "Zusätzliche Zeit eingetragen." : "Abwesenheit eingetragen.") +
       tage,
     ...(conflicts.length > 0 ? { conflicts } : {}),
+    // Mehrere betroffene Termine: alle auf einer Seite lösen statt einzeln im Kalender.
+    ...(conflicts.length > 0 && can(user.role, "kalender.verwalten")
+      ? { resolveHref: `/team/kalender/krank?person=${staffId}&von=${parsed.data.tag}&bis=${endDay}` }
+      : {}),
   };
 }
 

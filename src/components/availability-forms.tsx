@@ -650,7 +650,9 @@ function Feedback({ state }: { state: AvailabilityState }) {
         <p role="status" className="notice notice-success">
           {state.ok}
         </p>
-        {state.conflicts && state.conflicts.length > 0 && <AbsenceConflicts conflicts={state.conflicts} />}
+        {state.conflicts && state.conflicts.length > 0 && (
+          <AbsenceConflicts conflicts={state.conflicts} resolveHref={state.resolveHref} />
+        )}
         {state.blocked && state.blocked.length > 0 && (
           <div role="alert" className="notice notice-warn mt-3">
             <p>
@@ -675,14 +677,26 @@ function Feedback({ state }: { state: AvailabilityState }) {
  * Abwesenheit sperrt nur neue Buchungen; diese hier stehen weiter im
  * Kalender und müssen dort abgesagt oder verschoben werden.
  */
-function AbsenceConflicts({ conflicts }: { conflicts: NonNullable<AvailabilityState["conflicts"]> }) {
+function AbsenceConflicts({
+  conflicts,
+  resolveHref,
+}: {
+  conflicts: NonNullable<AvailabilityState["conflicts"]>;
+  resolveHref?: string;
+}) {
   const count = conflicts.length;
   return (
     <div role="alert" className="notice notice-warn mt-3">
       <p>
         {count === 1 ? "In dieser Zeit ist schon ein Termin gebucht." : `In dieser Zeit sind schon ${count} Termine gebucht.`}{" "}
-        Die Abwesenheit sperrt nur neue Buchungen — bitte im Kalender absagen oder verschieben.
+        Die Abwesenheit sperrt nur neue Buchungen
+        {resolveHref ? "." : " — bitte im Kalender absagen oder verschieben."}
       </p>
+      {resolveHref && (
+        <Link href={resolveHref} className="btn btn-outline py-2 px-3.5 text-fine mt-3">
+          Vertretung suchen oder absagen
+        </Link>
+      )}
       <ul className="mt-2 space-y-1 font-normal">
         {conflicts.map((conflict) => (
           <li key={conflict.bookingId}>

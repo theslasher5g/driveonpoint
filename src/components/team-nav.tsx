@@ -4,8 +4,6 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { logoutAction } from "@/app/team/actions";
-import { ROLE_LABEL } from "@/lib/auth/permissions";
-import type { StaffRole } from "@/lib/db/schema";
 import { BrandMark } from "./brand-mark";
 import { TeamIcon, type TeamIconName } from "./team-icons";
 import { site } from "@/lib/site";
@@ -29,11 +27,9 @@ type NavLink = { href: string; label: string; icon: TeamIconName };
 export function TeamNav({
   groups,
   name,
-  role,
 }: {
   groups: NavLink[][];
   name: string;
-  role: StaffRole;
 }) {
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
@@ -55,9 +51,8 @@ export function TeamNav({
     </Link>
   );
 
-  const roleLabel = ROLE_LABEL[role];
   const account = (
-    <div className="grid gap-3">
+    <div className="grid grid-cols-1 gap-3">
       <Link
         href="/team/konto"
         aria-current={isActive("/team/konto") ? "page" : undefined}
@@ -70,11 +65,7 @@ export function TeamNav({
         </span>
         <span className="min-w-0 text-fine leading-tight">
           <span className="font-bold block truncate">{name}</span>
-          {/* Heisst das Konto wie die Rolle (das erste Konto heisst
-              "Administration"), stünde dasselbe Wort zweimal untereinander. */}
-          <span className="text-slate block truncate">
-            {roleLabel !== name ? `${roleLabel}, ` : ""}Mein Konto
-          </span>
+          <span className="text-slate block truncate">Mein Konto</span>
         </span>
       </Link>
       <div className="flex items-center justify-between gap-3 px-2.5 text-fine">

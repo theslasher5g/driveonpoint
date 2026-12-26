@@ -1,4 +1,4 @@
-import { expandByDay } from "@/lib/course-parts";
+import { bookingParts, COURSE_MAX_OFFSET, expandByDay, lastStart } from "@/lib/course-parts";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -17,6 +17,13 @@ import {
 } from "@/lib/db/schema";
 import { currentProblems, type Problem } from "@/lib/monitoring";
 import { telHref } from "@/lib/phone";
+import { AutoRefresh } from "@/components/auto-refresh";
+import { BookingMenu, CourseMenu, type BookingMenuData } from "@/components/booking-menu";
+import { CoursePeople } from "@/components/course-people";
+import { customerHistories, describeHistory } from "@/lib/customer-history";
+import { waitlistsBetween } from "@/lib/waitlist";
+import { toggleNoShowAction } from "./kalender/actions";
+import { bookingMenuData, courseData, groupCourses } from "./kalender/booking-menu-data";
 import { site } from "@/lib/site";
 import {
   addDays,
@@ -79,8 +86,17 @@ export default async function TeamDashboard({
         status: bookings.status,
         customerName: bookings.customerName,
         customerPhone: bookings.customerPhone,
+        customerEmail: bookings.customerEmail,
         customerNote: bookings.customerNote,
+        noShowAt: bookings.noShowAt,
+        priceRappen: bookings.priceRappen,
+        reviewConsent: bookings.reviewConsent,
+        reviewRequestedAt: bookings.reviewRequestedAt,
+        staffId: bookings.staffId,
+        lessonTypeId: bookings.lessonTypeId,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
+        lessonCapacity: lessonTypes.capacity,
         staffName: staff.name,
       })
       .from(bookings)
@@ -124,12 +140,40 @@ export default async function TeamDashboard({
     .map(({ part, partIndex, partCount, ...row }) => ({
       ...row,
       startsAt: part.startsAt,
+      endsAt: part.endsAt,
+      beginsAt: row.startsAt,
+      lastStartsAt: lastStart(bookingParts(row)),
       part: partCount > 1 ? partIndex + 1 : null,
     }))
     .filter((entry) => inWeek(entry.startsAt))
     .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
-  const weekTotal = inThisWeek.length;
-  const upcoming = inThisWeek.slice(0, MAX_SHOWN);
+
+  const manages = can(user.role, "kalender.verwalten");
+  const viewer = { id: user.id, name: user.name, manages };
+  const [histories, waiting] = await Promise.all([
+    customerHistories(rows),
+    seesEveryone ? waitlistsBetween(zurichToInstant(addDays(today, -COURSE_MAX_OFFSET), "00:00"), weekStop) : [],
+  ]);
+
+  // Ein Kurstag ist ein Eintrag, egal wie viele angemeldet sind.
+  const { singles, courses } = groupCourses(inThisWeek);
+  const items = [
+    ...singles.map((entry) => ({ key: `${entry.id}-${entry.part}`, entry, course: null })),
+    ...courses.map(({ key, entries }) => ({
+      key,
+      entry: entries[0],
+      course: courseData(entries, viewer, histories, waiting),
+    })),
+  ].sort((a, b) => a.entry.startsAt.getTime() - b.entry.startsAt.getTime());
+  const weekTotal = items.length;
+  const upcoming = items.slice(0, MAX_SHOWN);
+
+  // Der eigene laufende oder nächste Termin, samt dem danach. Auch die
+  // Leitung sieht hier ihre eigenen, nicht irgendeinen aus dem Team.
+  const now = Date.now();
+  const [next, following] = items.filter(
+    ({ entry }) => entry.staffId === user.id && entry.endsAt.getTime() > now,
+  );
 
   // Gedeckt ist ein Angebot durch eine Serie oder ein künftiges Datum —
   // bei Kursen wie bei Fahrstunden.
@@ -148,14 +192,13 @@ export default async function TeamDashboard({
     }
   }
 
-  const todays = upcoming.filter((entry) => zurichDay(entry.startsAt) === today);
-  const manages = can(user.role, "kalender.verwalten");
+  const todays = upcoming.filter(({ entry }) => zurichDay(entry.startsAt) === today);
 
   // Nach Tagen gruppiert: "Heute", "Morgen", danach der Wochentag mit Datum.
   const byDay = new Map<string, typeof upcoming>();
-  for (const entry of upcoming) {
-    const day = zurichDay(entry.startsAt);
-    byDay.set(day, [...(byDay.get(day) ?? []), entry]);
+  for (const item of upcoming) {
+    const day = zurichDay(item.entry.startsAt);
+    byDay.set(day, [...(byDay.get(day) ?? []), item]);
   }
   const dayLabel = (day: string) =>
     day === today ? "Heute" : day === addDays(today, 1) ? "Morgen" : formatDayLong(day).replace(/ \d{4}$/, "");
@@ -164,6 +207,7 @@ export default async function TeamDashboard({
 
   return (
     <section className="shell band">
+      <AutoRefresh />
       <div className="lane max-w-5xl">
         {fehler === "keine-berechtigung" && (
           <p role="alert" className="notice notice-error mb-6">
@@ -235,6 +279,23 @@ export default async function TeamDashboard({
           </div>
         )}
 
+        {next && (
+          <NextCard
+            item={next}
+            menu={bookingMenuData(next.entry, viewer)}
+            history={next.course ? null : describeHistory(histories.get(next.entry.id))}
+            dayLabel={dayLabel(zurichDay(next.entry.startsAt))}
+            isToday={zurichDay(next.entry.startsAt) === today}
+            following={
+              following && zurichDay(following.entry.startsAt) === zurichDay(next.entry.startsAt)
+                ? `${zurichTime(following.entry.startsAt)} ${
+                    following.course?.title ?? following.entry.customerName ?? "Angaben gelöscht"
+                  }`
+                : null
+            }
+          />
+        )}
+
         <div className="flex items-baseline justify-between gap-4 mt-10 mb-3">
           <h2 className="text-section">{seesEveryone ? "Die nächsten 7 Tage im Team" : "Deine nächsten 7 Tage"}</h2>
           <Link href="/team/kalender?ansicht=woche" className="text-fine font-semibold text-signal-ink underline-offset-4 hover:underline shrink-0">
@@ -266,36 +327,56 @@ export default async function TeamDashboard({
                   </span>
                 </Link>
                 <ul className="divide-y divide-rule">
-                  {entries.map((entry) => (
-                    <li
-                      key={`${entry.id}-${entry.part}`}
-                      className="px-5 py-3 grid gap-x-5 gap-y-0.5 grid-cols-[3.5rem_minmax(0,1fr)] sm:grid-cols-[3.5rem_minmax(0,1fr)_auto] items-baseline"
-                    >
-                      <p className="nums font-bold">{zurichTime(entry.startsAt)}</p>
-                      <div className="min-w-0">
-                        <p className="font-semibold leading-snug">
-                          {entry.customerName ?? "Angaben gelöscht"}
-                          <span className="font-normal text-slate"> {entry.lessonName ?? "Termin"}
-                            {entry.part && `, ${entry.part}. Kurstag`}
-                          </span>
+                  {entries.map(({ key, entry, course }) => {
+                    const over = entry.endsAt.getTime() <= now;
+                    return (
+                      <li
+                        key={key}
+                        className="pl-5 pr-3 py-3 grid gap-x-4 grid-cols-[3.25rem_minmax(0,1fr)_auto] items-start"
+                      >
+                        <p className={`nums font-bold pt-1 ${over ? "text-slate" : ""}`}>
+                          {zurichTime(entry.startsAt)}
                         </p>
-                        {entry.customerPhone && (
-                          <a
-                            href={telHref(entry.customerPhone)}
-                            className="nums text-fine text-slate hover:text-signal-ink"
-                          >
-                            {entry.customerPhone}
-                          </a>
+                        <div className="min-w-0 pt-1">
+                          <p className={`font-semibold leading-snug ${over ? "text-slate" : ""}`}>
+                            {course ? (
+                              <span className="nums">{course.title}</span>
+                            ) : (
+                              (entry.customerName ?? "Angaben gelöscht")
+                            )}
+                            <span className="font-normal text-slate">
+                              {!course && ` ${entry.lessonName ?? "Termin"}`}
+                              {entry.part && ` ${entry.part}. Kurstag`}
+                              {course?.waitingLabel && `, ${course.waitingLabel}`}
+                            </span>
+                          </p>
+                          {!course && entry.noShowAt && (
+                            <p className="text-fine font-semibold text-danger">Nicht erschienen</p>
+                          )}
+                          {!course && entry.customerPhone && (
+                            <a
+                              href={telHref(entry.customerPhone)}
+                              className="nums text-fine text-slate hover:text-signal-ink"
+                            >
+                              {entry.customerPhone}
+                            </a>
+                          )}
+                          {!course && entry.customerNote && (
+                            <p className="text-fine text-slate mt-1 max-w-[60ch]">«{entry.customerNote}»</p>
+                          )}
+                          {course && <CoursePeople data={course.people} />}
+                          {seesEveryone && entry.staffName && (
+                            <p className="text-fine text-slate mt-0.5">bei {entry.staffName}</p>
+                          )}
+                        </div>
+                        {course ? (
+                          course.menu && <CourseMenu data={course.menu} />
+                        ) : (
+                          <BookingMenu data={bookingMenuData(entry, viewer)} />
                         )}
-                        {entry.customerNote && (
-                          <p className="text-fine text-slate mt-1 max-w-[60ch]">«{entry.customerNote}»</p>
-                        )}
-                      </div>
-                      <p className="text-fine text-slate col-start-2 sm:col-start-auto sm:text-right">
-                        {seesEveryone && entry.staffName ? entry.staffName : entry.reference}
-                      </p>
-                    </li>
-                  ))}
+                      </li>
+                    );
+                  })}
                 </ul>
               </section>
             ))}
@@ -316,3 +397,102 @@ export default async function TeamDashboard({
   );
 }
 
+/** "in 25 Minuten", "in 3 Stunden" — bei einem laufenden Termin, wie lange noch. */
+function countdown(startsAt: Date, endsAt: Date): string {
+  const minutes = (to: Date) => Math.max(1, Math.round((to.getTime() - Date.now()) / 60_000));
+  if (startsAt.getTime() <= Date.now()) {
+    const left = minutes(endsAt);
+    return left > 90 ? `noch bis ${zurichTime(endsAt)}` : `noch ${left} ${left === 1 ? "Minute" : "Minuten"}`;
+  }
+  const until = minutes(startsAt);
+  if (until <= 90) return `in ${until} ${until === 1 ? "Minute" : "Minuten"}`;
+  return `in ${Math.round(until / 60)} Stunden`;
+}
+
+/**
+ * Der eigene laufende oder nächste Termin, gross genug zum Bedienen am
+ * Treffpunkt: anrufen, Verspätung melden, "nicht erschienen".
+ */
+function NextCard({
+  item: { entry, course },
+  menu,
+  history,
+  dayLabel,
+  isToday,
+  following,
+}: {
+  item: {
+    entry: {
+      id: string;
+      startsAt: Date;
+      endsAt: Date;
+      part: number | null;
+      customerName: string | null;
+      customerPhone: string | null;
+      customerNote: string | null;
+      lessonName: string | null;
+      noShowAt: Date | null;
+    };
+    course: ReturnType<typeof courseData> | null;
+  };
+  menu: BookingMenuData;
+  history: { label: string | null; warnings: string[] } | null;
+  dayLabel: string;
+  isToday: boolean;
+  following: string | null;
+}) {
+  const running = entry.startsAt.getTime() <= Date.now();
+  return (
+    <section className="surface bg-paper mt-8 p-5 md:p-6" aria-label={running ? "Läuft gerade" : "Dein nächster Termin"}>
+      <p className="text-fine font-bold text-signal-ink">
+        {running ? "Läuft gerade" : "Dein nächster Termin"}
+        <span className="font-semibold text-slate">
+          , {isToday ? countdown(entry.startsAt, entry.endsAt) : dayLabel}
+        </span>
+      </p>
+      <p className="font-display text-2xl md:text-3xl font-bold leading-tight mt-2">
+        <span className="nums">{zurichTime(entry.startsAt)}</span>{" "}
+        {course ? <span className="nums">{course.title}</span> : (entry.customerName ?? "Angaben gelöscht")}
+      </p>
+      <p className="text-slate mt-1">
+        {course
+          ? [entry.part && `${entry.part}. Kurstag`, `bis ${zurichTime(entry.endsAt)} Uhr`].filter(Boolean).join(", ")
+          : `${entry.lessonName ?? "Termin"} bis ${zurichTime(entry.endsAt)} Uhr`}
+        {history?.label && `, ${history.label}`}
+      </p>
+      {history?.warnings.map((warning) => (
+        <p key={warning} className="text-fine font-semibold text-danger mt-1">
+          {warning}
+        </p>
+      ))}
+      {!course && entry.customerNote && <p className="mt-2 max-w-[60ch]">«{entry.customerNote}»</p>}
+      {!course && entry.noShowAt && <p className="font-semibold text-danger mt-2">Nicht erschienen</p>}
+
+      {course ? (
+        <CoursePeople data={course.people} />
+      ) : (
+        <div className="flex flex-wrap gap-2.5 mt-4">
+          {entry.customerPhone && (
+            <a href={telHref(entry.customerPhone)} className="btn btn-primary py-2.5 px-4">
+              Anrufen
+            </a>
+          )}
+          {menu.late && (
+            <a href={menu.late} className="btn btn-outline py-2.5 px-4">
+              SMS: 10 Min. später
+            </a>
+          )}
+          {menu.noShow && (
+            <form action={toggleNoShowAction}>
+              <input type="hidden" name="id" value={entry.id} />
+              <button type="submit" className="btn btn-outline py-2.5 px-4">
+                {menu.noShow === "markiert" ? "Doch erschienen" : "Nicht erschienen"}
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+      {following && <p className="nums text-fine text-slate mt-4 pt-3 border-t border-rule">Danach: {following}</p>}
+    </section>
+  );
+}

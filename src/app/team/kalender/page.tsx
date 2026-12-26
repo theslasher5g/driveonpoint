@@ -136,9 +136,17 @@ export default async function KalenderPage({
           </div>
 
           {manages && (
-            <Link href="/team/kalender/erfassen" className="btn btn-primary py-2.5 px-4">
-              + Termin erfassen
-            </Link>
+            <div className="flex flex-wrap gap-2.5">
+              <Link href={`/team/kalender/krank${focus ? `?person=${focus}` : ""}`} className="btn btn-outline py-2.5 px-4">
+                Jemand fällt aus
+              </Link>
+              <Link
+                href={`/team/kalender/erfassen${focus ? `?person=${focus}` : ""}`}
+                className="btn btn-primary py-2.5 px-4"
+              >
+                + Termin erfassen
+              </Link>
+            </div>
           )}
         </div>
 
@@ -246,8 +254,7 @@ export default async function KalenderPage({
               visibleIds={visibleIds}
               focus={focus}
               seesEveryone={seesEveryone}
-              manages={manages}
-              userId={user.id}
+              viewer={{ id: user.id, name: user.name, manages }}
               mayEditAvailability={mayEditAvailability}
             />
           ) : (
@@ -256,8 +263,7 @@ export default async function KalenderPage({
               visibleIds={visibleIds}
               focus={focus}
               seesEveryone={seesEveryone}
-              manages={manages}
-              userId={user.id}
+              viewer={{ id: user.id, name: user.name, manages }}
               mayEditAvailability={mayEditAvailability}
             />
           )}

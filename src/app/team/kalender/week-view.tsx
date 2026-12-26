@@ -1,4 +1,5 @@
 import { bookingParts, COURSE_MAX_OFFSET, expandByDay, lastStart, sessionDays } from "@/lib/course-parts";
+import Link from "next/link";
 import { and, eq, gte, inArray, lte, or } from "drizzle-orm";
 import { db } from "@/lib/db";
 import {
@@ -12,14 +13,11 @@ import {
 import { bookingTimes, mayFallBetween, occupiesTime } from "@/lib/booking";
 import { ruleAppliesOn } from "@/lib/availability-rules";
 import { customerHistories, describeHistory, type CustomerHistory } from "@/lib/customer-history";
-import { env } from "@/lib/env";
-import { reviewAskable } from "@/lib/reviews";
 import { waitlistsBetween } from "@/lib/waitlist";
-import { requestReviewAction, toggleNoShowAction } from "./actions";
+import { bookingMenuData, courseData, groupCourses, shortLesson, type CourseData, type Viewer } from "./booking-menu-data";
 import { telHref } from "@/lib/phone";
 import {
   addDays,
-  formatDayLong,
   formatTimeSpan,
   minutesSinceMidnight,
   todayInZurich,
@@ -29,8 +27,8 @@ import {
   zurichToInstant,
   zurichWeekday,
 } from "@/lib/time";
-import { ActionMenu, ActionMenuItem } from "@/components/action-menu";
-import { CancelBookingButton } from "@/components/cancel-booking-button";
+import { BookingMenu, CourseMenu } from "@/components/booking-menu";
+import { CoursePeople } from "@/components/course-people";
 import { DeleteExceptionButton } from "@/components/availability-delete";
 
 type Entry = {
@@ -46,8 +44,11 @@ type Entry = {
   customerNote: string | null;
   staffId: string | null;
   staffName: string | null;
+  lessonTypeId: string | null;
   lessonName: string | null;
+  lessonSlug: string | null;
   lessonCapacity: number | null;
+  priceRappen: number;
   reviewConsent: boolean;
   reviewRequestedAt: Date | null;
   /** Beginn des ganzen Termins, auch auf der Karte des 2. Kurstags. */
@@ -59,12 +60,28 @@ type Entry = {
 };
 
 /** Ein Verfügbarkeitsfenster einer Person — mehrere Angebote zur selben Zeit zusammengefasst. */
-type FreeBlock = { staffId: string; from: string; to: string; lessons: string[] };
+type FreeBlock = {
+  staffId: string;
+  from: string;
+  to: string;
+  lessons: string[];
+  /** Zum Erfassen, mit Person, Tag und Angebot schon ausgefüllt. */
+  href: string;
+};
+
+type FreeLesson = {
+  /** null: Zusatzzeit für alle Angebote. */
+  id: string | null;
+  slug: string | null;
+  name: string;
+  capacity: number;
+};
 
 type Item =
   | { kind: "frei"; start: number; block: FreeBlock }
   | { kind: "abwesend"; start: number; absence: Absence }
-  | { kind: "termin"; start: number; entry: Entry };
+  | { kind: "termin"; start: number; entry: Entry }
+  | { kind: "kurs"; start: number; key: string; entry: Entry; course: CourseData };
 
 type Absence = {
   id: string;
@@ -88,23 +105,20 @@ export async function WeekView({
   start,
   visibleIds,
   seesEveryone,
-  manages,
-  userId,
+  viewer,
   mayEditAvailability,
 }: {
   start: string;
   visibleIds: string[];
   focus?: string;
   seesEveryone: boolean;
-  manages: boolean;
-  /** Eigene Termine darf auch die Fahrlehrperson als "nicht erschienen" markieren. */
-  userId: string;
+  viewer: Viewer;
   mayEditAvailability: boolean;
 }) {
   const end = addDays(start, 6);
   const days = Array.from({ length: 7 }, (_, index) => addDays(start, index));
   const today = todayInZurich();
-  const now = Date.now();
+  const { manages } = viewer;
 
   const [entries, rules, exceptions, people, offerings] = await Promise.all([
     db
@@ -120,8 +134,11 @@ export async function WeekView({
         customerNote: bookings.customerNote,
         staffId: bookings.staffId,
         staffName: staff.name,
+        lessonTypeId: bookings.lessonTypeId,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
         lessonCapacity: lessonTypes.capacity,
+        priceRappen: bookings.priceRappen,
         reviewConsent: bookings.reviewConsent,
         reviewRequestedAt: bookings.reviewRequestedAt,
       })
@@ -152,6 +169,8 @@ export async function WeekView({
         validFrom: availabilityRules.validFrom,
         validUntil: availabilityRules.validUntil,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
+        lessonCapacity: lessonTypes.capacity,
       })
       .from(availabilityRules)
       .innerJoin(lessonTypes, eq(lessonTypes.id, availabilityRules.lessonTypeId))
@@ -187,6 +206,8 @@ export async function WeekView({
         note: availabilityExceptions.note,
         lessonTypeId: availabilityExceptions.lessonTypeId,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
+        lessonCapacity: lessonTypes.capacity,
         lessonActive: lessonTypes.active,
       })
       .from(availabilityExceptions)
@@ -207,13 +228,13 @@ export async function WeekView({
   ]);
 
   const assigned = new Set(offerings.map((row) => `${row.staffId}|${row.lessonTypeId}`));
-  const reviewsEnabled = !!env.googleReviewUrl;
   const histories = await customerHistories(entries.filter((entry) => entry.status !== "abgesagt"));
   // Wartelisten gehören zu keinem Konto, nur wer alle sieht oder Termine
-  // verwaltet, kann damit etwas anfangen.
+  // verwaltet, kann damit etwas anfangen. Ab dem frühesten Kursbeginn, damit
+  // die Warteliste auch an der Karte des 2. Kurstags steht.
   const waiting =
     seesEveryone || manages
-      ? await waitlistsBetween(zurichToInstant(start, "00:00"), zurichToInstant(end, "23:59"))
+      ? await waitlistsBetween(zurichToInstant(addDays(start, -COURSE_MAX_OFFSET), "00:00"), zurichToInstant(end, "23:59"))
       : [];
 
   // Ein Kurs über mehrere Tage erscheint an jedem davon.
@@ -226,13 +247,20 @@ export async function WeekView({
     part: partCount > 1 ? partIndex + 1 : null,
   }));
 
+  // Ein Kurs mit Anmeldungen steht schon als Karte da; daneben nochmals
+  // "Verfügbar" zur selben Zeit wäre doppelt.
+  const booked = new Set(
+    entries
+      .filter((entry) => entry.status !== "abgesagt" && (entry.lessonCapacity ?? 1) > 1)
+      .map((entry) => `${entry.staffId}|${entry.lessonTypeId}|${entry.startsAt.getTime()}`),
+  );
   const nameOf = new Map(people.map((person) => [person.id, person.name]));
   // Wer nur den eigenen Kalender sieht, muss seinen Namen nicht auf jeder Karte lesen.
   const showPerson = seesEveryone;
 
   return (
     <div>
-      <Legend />
+      <Legend manages={manages} />
 
       {/* Ab md sieben Spalten mit Mindestbreite und bei Bedarf seitlich
           scrollbar: bei md:grid-cols-7 wurden die Spalten auf einem Tablet
@@ -246,10 +274,28 @@ export async function WeekView({
           // Freie Fenster je Person und Zeit zusammenfassen: dieselbe Person
           // von 8 bis 12 für drei Angebote ist ein Block, nicht drei.
           const free = new Map<string, FreeBlock>();
-          const addFree = (staffId: string, from: string, to: string, lesson: string) => {
+          const addFree = (
+            staffId: string,
+            { start: rawFrom, end: rawTo }: { start: string; end: string },
+            lesson: FreeLesson,
+            begins: { day: string; time: string },
+          ) => {
+            const from = rawFrom.slice(0, 5);
+            const to = rawTo.slice(0, 5);
+            const isCourse = lesson.capacity > 1;
+            const beginsAt = zurichToInstant(begins.day, begins.time.slice(0, 5));
+            if (isCourse && booked.has(`${staffId}|${lesson.id}|${beginsAt.getTime()}`)) return;
+
             const key = `${staffId}|${from}|${to}`;
-            const block = free.get(key) ?? { staffId, from, to, lessons: [] };
-            if (!block.lessons.includes(lesson)) block.lessons.push(lesson);
+            const query = new URLSearchParams({ person: staffId, tag: begins.day });
+            if (lesson.slug) query.set("angebot", lesson.slug);
+            // Ein Kurs hat genau eine Zeit, da ist nichts mehr zu wählen.
+            if (isCourse) query.set("zeit", begins.time.slice(0, 5));
+            const href = `/team/kalender/erfassen?${query}`;
+            const block = free.get(key) ?? { staffId, from, to, lessons: [], href };
+            if (!block.lessons.includes(lesson.name)) block.lessons.push(lesson.name);
+            // Mehrere Angebote zur selben Zeit: am häufigsten ist die Fahrstunde.
+            if (lesson.slug === "fahrstunde") block.href = href;
             free.set(key, block);
           };
           for (const rule of rules) {
@@ -270,7 +316,17 @@ export async function WeekView({
                   entry.startTime.slice(0, 5) === rule.startTime.slice(0, 5),
               );
               if (skipped) continue;
-              addFree(rule.staffId, next.start.slice(0, 5), next.end.slice(0, 5), rule.lessonName);
+              addFree(
+                rule.staffId,
+                next,
+                {
+                  id: rule.lessonTypeId,
+                  slug: rule.lessonSlug,
+                  name: rule.lessonName,
+                  capacity: rule.lessonCapacity,
+                },
+                { day: first, time: rule.startTime },
+              );
             }
           }
           for (const entry of exceptions) {
@@ -288,7 +344,17 @@ export async function WeekView({
             ) {
               continue;
             }
-            addFree(entry.staffId, part.start.slice(0, 5), part.end.slice(0, 5), entry.lessonName ?? "alle Angebote");
+            addFree(
+              entry.staffId,
+              part,
+              {
+                id: entry.lessonTypeId,
+                slug: entry.lessonSlug,
+                name: entry.lessonName ?? "alle Angebote",
+                capacity: entry.lessonCapacity ?? 1,
+              },
+              { day: entry.day, time: entry.startTime },
+            );
           }
 
           const dayEntries = shown.filter((entry) => zurichDay(entry.startsAt) === day);
@@ -296,6 +362,7 @@ export async function WeekView({
             .filter((entry) => entry.status === "abgesagt")
             .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
 
+          const grouped = groupCourses(dayEntries.filter((entry) => entry.status !== "abgesagt"));
           const items: Item[] = [
             ...[...free.values()].map(
               (block): Item => ({ kind: "frei", start: minutesSinceMidnight(block.from), block }),
@@ -310,18 +377,31 @@ export async function WeekView({
                   absence,
                 }),
               ),
-            ...dayEntries
-              .filter((entry) => entry.status !== "abgesagt")
-              .map(
-                (entry): Item => ({
-                  kind: "termin",
-                  start: minutesSinceMidnight(zurichTime(entry.startsAt)),
-                  entry,
-                }),
-              ),
+            ...grouped.singles.map(
+              (entry): Item => ({
+                kind: "termin",
+                start: minutesSinceMidnight(zurichTime(entry.startsAt)),
+                entry,
+              }),
+            ),
+            ...grouped.courses.map(
+              ({ key, entries: participants }): Item => ({
+                kind: "kurs",
+                start: minutesSinceMidnight(zurichTime(participants[0].startsAt)),
+                key,
+                entry: participants[0],
+                course: courseData(participants, viewer, histories, waiting),
+              }),
+            ),
           ].sort((a, b) => a.start - b.start || order(a) - order(b));
 
-          const dayWaiting = waiting.filter((entry) => zurichDay(entry.startsAt) === day);
+          // Wartelisten ohne Kurskarte (sonst stehen sie dort).
+          const onCards = new Set(
+            items.flatMap((item) => (item.kind === "kurs" ? item.course.people.waiting.map((entry) => entry.id) : [])),
+          );
+          const dayWaiting = waiting.filter(
+            (entry) => zurichDay(entry.startsAt) === day && !onCards.has(entry.id),
+          );
           const empty = items.length === 0 && cancelled.length === 0 && dayWaiting.length === 0;
 
           return (
@@ -346,11 +426,8 @@ export async function WeekView({
                 {items.map((item) => {
                   if (item.kind === "frei") {
                     const { block } = item;
-                    return (
-                      <li
-                        key={`frei-${block.staffId}-${block.from}-${block.to}`}
-                        className="cal-free rounded-[var(--radius-control)] px-2.5 py-2"
-                      >
+                    const content = (
+                      <>
                         <p className="tabular-nums text-fine font-bold text-deep/80">
                           {block.from}–{block.to}
                         </p>
@@ -361,6 +438,22 @@ export async function WeekView({
                           <p className="text-fine leading-snug font-semibold text-deep/80 mt-0.5">
                             {firstName(nameOf.get(block.staffId))}
                           </p>
+                        )}
+                      </>
+                    );
+                    const linked = manages && day >= today;
+                    return (
+                      <li
+                        key={`frei-${block.staffId}-${block.from}-${block.to}`}
+                        className={`cal-free rounded-[var(--radius-control)] ${linked ? "hover:border-deep/60 transition-colors" : "px-2.5 py-2"}`}
+                      >
+                        {linked ? (
+                          <Link href={block.href} className="block px-2.5 py-2 rounded-[inherit]">
+                            {content}
+                            <span className="text-fine font-semibold text-signal-ink block mt-0.5">Eintragen</span>
+                          </Link>
+                        ) : (
+                          content
                         )}
                       </li>
                     );
@@ -391,16 +484,31 @@ export async function WeekView({
                     );
                   }
 
+                  if (item.kind === "kurs") {
+                    const { entry, course } = item;
+                    return (
+                      <li key={item.key} className="cal-booking rounded-[var(--radius-control)] pl-2.5 pr-1 py-2">
+                        <div className="flex items-start justify-between gap-1">
+                          <p className="tabular-nums text-fine font-bold pt-1.5 whitespace-nowrap">
+                            {zurichTime(entry.startsAt)}–{zurichTime(entry.endsAt)}
+                          </p>
+                          {course.menu && <CourseMenu data={course.menu} />}
+                        </div>
+                        <p className="text-[0.85rem] font-semibold leading-snug nums">{course.title}</p>
+                        {entry.part && <p className="text-fine text-slate leading-snug">{entry.part}. Kurstag</p>}
+                        {course.waitingLabel && (
+                          <p className="text-fine text-slate leading-snug">{course.waitingLabel}</p>
+                        )}
+                        {showPerson && entry.staffName && (
+                          <p className="text-fine text-slate leading-snug">bei {firstName(entry.staffName)}</p>
+                        )}
+                        <CoursePeople data={course.people} />
+                      </li>
+                    );
+                  }
+
                   const { entry } = item;
                   const pending = entry.status === "angefragt";
-                  const started = entry.beginsAt.getTime() <= now;
-                  const isCourse = (entry.lessonCapacity ?? 1) > 1;
-                  const mayMarkNoShow =
-                    started && !pending && (manages || entry.staffId === userId);
-                  const mayAskReview =
-                    reviewAskable(entry) &&
-                    (manages || entry.staffId === userId);
-                  const mayAskCourseReview = reviewsEnabled && manages && isCourse && started;
                   return (
                     <li
                       key={entry.id}
@@ -415,55 +523,7 @@ export async function WeekView({
                         <p className="tabular-nums text-fine font-bold pt-1.5 whitespace-nowrap">
                           {zurichTime(entry.startsAt)}–{zurichTime(entry.endsAt)}
                         </p>
-                        {(manages || mayMarkNoShow || mayAskReview) && (
-                          <ActionMenu label={`Termin von ${entry.customerName ?? "Kundschaft"} verwalten`}>
-                            {manages && !started && (
-                              <ActionMenuItem href={`/team/kalender/verschieben?id=${entry.id}`}>
-                                Verschieben
-                              </ActionMenuItem>
-                            )}
-                            {manages && isCourse && !started && (
-                              <ActionMenuItem href={`/team/kalender/kurs-verschieben?id=${entry.id}`}>
-                                Ganzen Kurs verschieben
-                              </ActionMenuItem>
-                            )}
-                            {mayMarkNoShow && (
-                              <form action={toggleNoShowAction}>
-                                <input type="hidden" name="id" value={entry.id} />
-                                <ActionMenuItem type="submit">
-                                  {entry.noShowAt ? "Doch erschienen" : "Nicht erschienen"}
-                                </ActionMenuItem>
-                              </form>
-                            )}
-                            {mayAskReview && (
-                              <form action={requestReviewAction}>
-                                <input type="hidden" name="id" value={entry.id} />
-                                <ActionMenuItem type="submit">Um Bewertung bitten</ActionMenuItem>
-                              </form>
-                            )}
-                            {mayAskCourseReview && (
-                              <form action={requestReviewAction}>
-                                <input type="hidden" name="id" value={entry.id} />
-                                <input type="hidden" name="umfang" value="kurs" />
-                                <ActionMenuItem type="submit">Ganzen Kurs um Bewertung bitten</ActionMenuItem>
-                              </form>
-                            )}
-                            {manages && (
-                              <CancelBookingButton
-                                bookingId={entry.id}
-                                customerName={entry.customerName}
-                                when={`${formatDayLong(zurichDay(entry.beginsAt))}, ${zurichTime(entry.beginsAt)} Uhr`}
-                                hasEmail={!!entry.customerEmail}
-                                started={started}
-                              />
-                            )}
-                            {manages && isCourse && !started && (
-                              <ActionMenuItem href={`/team/kalender/kurs-absagen?id=${entry.id}`} danger>
-                                Ganzen Kurs absagen
-                              </ActionMenuItem>
-                            )}
-                          </ActionMenu>
-                        )}
+                        <BookingMenu data={bookingMenuData(entry, viewer)} />
                       </div>
                       {pending && (
                         <p
@@ -482,13 +542,9 @@ export async function WeekView({
                       <p className="text-[0.85rem] font-semibold leading-snug pr-1.5">
                         {entry.customerName ?? "Angaben gelöscht"}
                       </p>
-                      <HistoryLine
-                        history={histories.get(entry.id)}
-                        course={(entry.lessonCapacity ?? 1) > 1}
-                      />
+                      <HistoryLine history={histories.get(entry.id)} />
                       <p className="text-fine text-slate leading-snug pr-1.5">
                         {entry.lessonName && shortLesson(entry.lessonName)}
-                        {entry.part && `, ${entry.part}. Kurstag`}
                       </p>
                       {showPerson && entry.staffName && (
                         <p className="text-fine text-slate leading-snug pr-1.5">bei {firstName(entry.staffName)}</p>
@@ -562,20 +618,6 @@ export async function WeekView({
   );
 }
 
-/**
- * In der schmalen Tagesspalte die übliche Kurzform — "Verkehrskundeunterricht"
- * brach dort sonst über drei Zeilen um.
- */
-function shortLesson(name: string): string {
-  if (name === "Verkehrskundeunterricht") return "VKU";
-  // Weiche Trennstellen an der Wortfuge: die Spalte trennt nur dort
-  // (hyphens: manual), statt "Schnupperstun-de".
-  return name
-    .replace("Schnupperstunde", "Schnupper\u00ADstunde")
-    .replace("Nothilfekurs", "Nothilfe\u00ADkurs")
-    .replace("Fahrstunde", "Fahr\u00ADstunde");
-}
-
 /** Vorname genügt im kleinen Team und passt in die Spalte. */
 function firstName(name: string | null | undefined): string {
   return name?.trim().split(/\s+/)[0] || "Unbekannt";
@@ -585,14 +627,8 @@ function firstName(name: string | null | undefined): string {
  * "Erster Termin" / "4. Termin" und Warnungen wie "1× nicht erschienen" —
  * damit man beim Blick in den Kalender weiss, mit wem man es zu tun hat.
  */
-function HistoryLine({
-  history,
-  course,
-}: {
-  history: CustomerHistory | undefined;
-  course: boolean;
-}) {
-  const { label, warnings } = describeHistory(history, { course });
+function HistoryLine({ history }: { history: CustomerHistory | undefined }) {
+  const { label, warnings } = describeHistory(history);
   if (!label && warnings.length === 0) return null;
   return (
     <>
@@ -611,12 +647,12 @@ function order(item: Item): number {
   return item.kind === "frei" ? 0 : item.kind === "abwesend" ? 1 : 2;
 }
 
-function Legend() {
+function Legend({ manages }: { manages: boolean }) {
   return (
     <ul className="flex flex-wrap gap-x-5 gap-y-2 text-fine text-slate" aria-label="Legende">
       <li>
         <span className="cal-swatch cal-free mr-1.5" aria-hidden="true" />
-        Verfügbar – hier kann gebucht werden
+        Verfügbar{manages ? " – antippen zum Eintragen" : " – hier kann gebucht werden"}
       </li>
       <li>
         <span className="cal-swatch cal-booking mr-1.5" aria-hidden="true" />

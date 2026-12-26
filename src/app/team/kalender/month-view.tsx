@@ -1,14 +1,13 @@
-import { bookingParts, expandByDay, lastStart } from "@/lib/course-parts";
+import { bookingParts, COURSE_MAX_OFFSET, expandByDay, lastStart } from "@/lib/course-parts";
 import Link from "next/link";
 import { and, asc, eq, gte, inArray, lte, or } from "drizzle-orm";
 import { bookingTimes, isConfirmed, mayFallBetween } from "@/lib/booking";
 import { customerHistories, describeHistory } from "@/lib/customer-history";
-import { env } from "@/lib/env";
-import { reviewAskable } from "@/lib/reviews";
+import { waitlistsBetween } from "@/lib/waitlist";
 import { db } from "@/lib/db";
 import { availabilityExceptions, bookings, lessonTypes, staff } from "@/lib/db/schema";
 import {
-  formatDayLong,
+  addDays,
   formatTimeSpan,
   monthName,
   todayInZurich,
@@ -17,6 +16,7 @@ import {
   zurichTime,
   zurichToInstant,
 } from "@/lib/time";
+import { bookingMenuData, courseData, groupCourses, type Viewer } from "./booking-menu-data";
 import { DayEntries, type DayAbsence, type DayBooking } from "./day-entries";
 import { monthGridDays, yearMonthOf } from "./dates";
 
@@ -27,23 +27,20 @@ export async function MonthView({
   visibleIds,
   focus,
   seesEveryone,
-  manages,
-  userId,
+  viewer,
   mayEditAvailability,
 }: {
   yearMonth: string;
   visibleIds: string[];
   focus?: string;
   seesEveryone: boolean;
-  manages: boolean;
-  userId: string;
+  viewer: Viewer;
   mayEditAvailability: boolean;
 }) {
   const days = monthGridDays(yearMonth);
   const gridStart = days[0];
   const gridEnd = days[days.length - 1];
   const today = todayInZurich();
-  const now = Date.now();
 
   const [entries, absenceRows] = await Promise.all([
     db
@@ -56,8 +53,11 @@ export async function MonthView({
         customerNote: bookings.customerNote,
         staffId: bookings.staffId,
         staffName: staff.name,
+        lessonTypeId: bookings.lessonTypeId,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
         lessonCapacity: lessonTypes.capacity,
+        priceRappen: bookings.priceRappen,
         noShowAt: bookings.noShowAt,
         status: bookings.status,
         reviewConsent: bookings.reviewConsent,
@@ -101,7 +101,15 @@ export async function MonthView({
       .orderBy(asc(availabilityExceptions.startTime)),
   ]);
 
-  const histories = await customerHistories(entries);
+  const [histories, waiting] = await Promise.all([
+    customerHistories(entries),
+    seesEveryone || viewer.manages
+      ? waitlistsBetween(
+          zurichToInstant(addDays(gridStart, -COURSE_MAX_OFFSET), "00:00"),
+          zurichToInstant(gridEnd, "23:59"),
+        )
+      : [],
+  ]);
   // Ein Kurs über mehrere Tage steht an jedem davon.
   const byDayParts = expandByDay(entries).map(({ part, partIndex, partCount, ...entry }) => ({
     ...entry,
@@ -128,44 +136,45 @@ export async function MonthView({
         {days.map((day) => {
           const inMonth = yearMonthOf(day) === yearMonth;
           const isToday = day === today;
-          const dayEntries = byDayParts
-            .filter((entry) => zurichDay(entry.startsAt) === day)
-            .sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
-          const shown = dayEntries.slice(0, MAX_CHIPS_PER_DAY);
-          const overflow = dayEntries.length - shown.length;
+          const { singles, courses } = groupCourses(
+            byDayParts.filter((entry) => zurichDay(entry.startsAt) === day),
+          );
           const dayHref = `/team/kalender?ansicht=woche&woche=${day}${focus ? `&person=${focus}` : ""}`;
-
-          const shownEntries: DayBooking[] = shown.map((entry) => ({
-            id: entry.id,
+          const common = (entry: (typeof byDayParts)[number]) => ({
             timeLabel: `${zurichTime(entry.startsAt)}–${zurichTime(entry.endsAt)}`,
-            when: `${formatDayLong(zurichDay(entry.beginsAt))}, ${zurichTime(entry.beginsAt)} Uhr`,
-            started: entry.beginsAt.getTime() <= now,
-            hasEmail: !!entry.customerEmail,
-            customerName: entry.customerName ?? "Angaben gelöscht",
-            customerPhone: entry.customerPhone,
-            customerNote: entry.customerNote,
-            lessonName: entry.part && entry.lessonName ? `${entry.lessonName}, ${entry.part}. Kurstag` : entry.lessonName,
             staffName: seesEveryone && !focus ? entry.staffName : null,
-            history: describeHistory(histories.get(entry.id), {
-              course: (entry.lessonCapacity ?? 1) > 1,
-            }),
-            cancellableCourse: (entry.lessonCapacity ?? 1) > 1 && entry.beginsAt.getTime() > now,
-            review: {
-              single: reviewAskable(entry) && (manages || entry.staffId === userId),
-              course:
-                !!env.googleReviewUrl &&
-                manages &&
-                (entry.lessonCapacity ?? 1) > 1 &&
-                entry.lastStartsAt.getTime() <= now,
-            },
-            // Begonnene Termine: Leitung für alle, Fahrlehrperson für die eigenen.
-            noShow:
-              entry.beginsAt.getTime() <= now && (manages || entry.staffId === userId)
-                ? entry.noShowAt
-                  ? "markiert"
-                  : "offen"
-                : null,
-          }));
+          });
+
+          const dayEntries = [
+            ...singles.map((entry) => ({
+              at: entry.startsAt,
+              card: {
+                kind: "termin",
+                id: entry.id,
+                ...common(entry),
+                menu: bookingMenuData(entry, viewer),
+                customerName: entry.customerName ?? "Angaben gelöscht",
+                customerPhone: entry.customerPhone,
+                customerNote: entry.customerNote,
+                lessonName: entry.lessonName,
+                noShow: !!entry.noShowAt,
+                history: describeHistory(histories.get(entry.id)),
+              } satisfies DayBooking,
+            })),
+            // Ein Kurs ist ein Eintrag, nicht zwölf.
+            ...courses.map(({ key, entries: participants }) => ({
+              at: participants[0].startsAt,
+              card: {
+                kind: "kurs",
+                id: key,
+                ...common(participants[0]),
+                part: participants[0].part,
+                course: courseData(participants, viewer, histories, waiting),
+              } satisfies DayBooking,
+            })),
+          ].sort((a, b) => a.at.getTime() - b.at.getTime());
+          const shownEntries: DayBooking[] = dayEntries.slice(0, MAX_CHIPS_PER_DAY).map((entry) => entry.card);
+          const overflow = dayEntries.length - shownEntries.length;
 
           const dayAbsences: DayAbsence[] = absenceRows
             .filter((row) => row.day === day)
@@ -201,7 +210,6 @@ export async function MonthView({
               <DayEntries
                 bookings={shownEntries}
                 absences={dayAbsences}
-                manages={manages}
                 mayEditAvailability={mayEditAvailability}
               />
 

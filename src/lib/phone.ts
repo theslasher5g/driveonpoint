@@ -130,3 +130,16 @@ export function parsePhone(raw: string): string | null {
 export function phoneFrom(formData: FormData, name = "telefon"): string | null {
   return parsePhone(rawPhoneFrom(formData, name));
 }
+
+/**
+ * Link, der auf dem eigenen Telefon eine SMS mit fertigem Text öffnet.
+ * Verschickt wird sie erst dort, von der eigenen Nummer. Null bei einer
+ * Schweizer Festnetznummer: dort kommt keine SMS an.
+ *
+ * "?&body=" statt "?body=": so lesen iPhone und Android denselben Link.
+ */
+export function smsHref(phone: string, text: string): string | null {
+  const number = (normalisePhone(DEFAULT_COUNTRY, phone) ?? phone).replace(/[^0-9+]/g, "");
+  if (number.startsWith("+41") && !number.startsWith("+417")) return null;
+  return `sms:${number}?&body=${encodeURIComponent(text)}`;
+}

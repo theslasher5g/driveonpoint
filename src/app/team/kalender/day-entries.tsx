@@ -1,32 +1,37 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ActionMenu, ActionMenuItem } from "@/components/action-menu";
-import { CancelBookingButton } from "@/components/cancel-booking-button";
-import { requestReviewAction, toggleNoShowAction } from "./actions";
+import { BookingMenu, CourseMenu, type BookingMenuData } from "@/components/booking-menu";
+import { CoursePeople } from "@/components/course-people";
 import { DeleteExceptionButton } from "@/components/availability-delete";
 import { telHref } from "@/lib/phone";
+import type { CourseData } from "./booking-menu-data";
 
-export type DayBooking = {
+type DaySingle = {
+  kind: "termin";
   id: string;
   timeLabel: string;
-  /** Beginn mit Datum, für die Rückfrage beim Absagen. */
-  when: string;
-  started: boolean;
-  hasEmail: boolean;
+  staffName: string | null;
+  menu: BookingMenuData;
   customerName: string;
   customerPhone: string | null;
   customerNote: string | null;
   lessonName: string | null;
-  staffName: string | null;
+  noShow: boolean;
   history: { label: string | null; warnings: string[] };
-  /** Kurstermin, der noch nicht begonnen hat — dann lässt er sich als Ganzes absagen. */
-  cancellableCourse: boolean;
-  /** Begonnen und darf markiert werden: "offen" oder schon "markiert"; sonst null. */
-  noShow: "offen" | "markiert" | null;
-  /** Um eine Google-Bewertung bitten: dieser Termin, ganzer Kurs. */
-  review: { single: boolean; course: boolean };
 };
+
+/** Ein Kurstag mit allen Anmeldungen. */
+type DayCourse = {
+  kind: "kurs";
+  id: string;
+  timeLabel: string;
+  staffName: string | null;
+  part: number | null;
+  course: CourseData;
+};
+
+export type DayBooking = DaySingle | DayCourse;
 
 export type DayAbsence = {
   id: string;
@@ -48,19 +53,19 @@ type Selection = { kind: "buchung" | "abwesenheit"; id: string };
 export function DayEntries({
   bookings,
   absences,
-  manages,
   mayEditAvailability,
 }: {
   bookings: DayBooking[];
   absences: DayAbsence[];
-  manages: boolean;
   mayEditAvailability: boolean;
 }) {
   const [selected, setSelected] = useState<Selection | null>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
 
-  const booking =
-    selected?.kind === "buchung" ? bookings.find((entry) => entry.id === selected.id) ?? null : null;
+  const entry =
+    selected?.kind === "buchung" ? bookings.find((candidate) => candidate.id === selected.id) ?? null : null;
+  const booking = entry?.kind === "termin" ? entry : null;
+  const course = entry?.kind === "kurs" ? entry : null;
   const absence =
     selected?.kind === "abwesenheit"
       ? absences.find((entry) => entry.id === selected.id) ?? null
@@ -69,7 +74,7 @@ export function DayEntries({
   // Ein Boolean als Abhängigkeit, kein Objekt: die Props kommen bei jedem
   // Server-Render neu, die Referenz ändert sich also ständig. Verschwindet
   // der gewählte Eintrag (abgesagt, entfernt), schliesst sich der Dialog.
-  const isOpen = booking !== null || absence !== null;
+  const isOpen = entry !== null || absence !== null;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -107,7 +112,10 @@ export function DayEntries({
                 {entry.timeLabel.slice(0, 5).replace(/^0/, "")}
               </span>
               <span className="nums font-bold hidden sm:inline">{entry.timeLabel.slice(0, 5)}</span>
-              <span className="hidden sm:inline"> {entry.customerName}</span>
+              <span className="hidden sm:inline">
+                {" "}
+                {entry.kind === "kurs" ? entry.course.title : entry.customerName}
+              </span>
             </button>
           </li>
         ))}
@@ -123,6 +131,7 @@ export function DayEntries({
             <>
               <p className="nums text-fine font-bold">{booking.timeLabel}</p>
               <p className="text-base leading-snug mt-1">{booking.customerName}</p>
+              {booking.noShow && <p className="text-fine font-semibold text-danger mt-0.5">Nicht erschienen</p>}
               {(booking.history.label || booking.history.warnings.length > 0) && (
                 <p className="text-fine text-slate leading-snug mt-0.5">
                   {booking.history.label}
@@ -151,55 +160,25 @@ export function DayEntries({
               )}
 
               <DialogActions onClose={() => setSelected(null)}>
-                {(manages || booking.noShow || booking.review.single) && (
-                  <ActionMenu label="Termin verwalten" align="left">
-                    {manages && !booking.started && (
-                      <ActionMenuItem href={`/team/kalender/verschieben?id=${booking.id}`}>
-                        Verschieben
-                      </ActionMenuItem>
-                    )}
-                    {manages && booking.cancellableCourse && (
-                      <ActionMenuItem href={`/team/kalender/kurs-verschieben?id=${booking.id}`}>
-                        Ganzen Kurs verschieben
-                      </ActionMenuItem>
-                    )}
-                    {booking.noShow && (
-                      <form action={toggleNoShowAction}>
-                        <input type="hidden" name="id" value={booking.id} />
-                        <ActionMenuItem type="submit">
-                          {booking.noShow === "markiert" ? "Doch erschienen" : "Nicht erschienen"}
-                        </ActionMenuItem>
-                      </form>
-                    )}
-                    {booking.review.single && (
-                      <form action={requestReviewAction}>
-                        <input type="hidden" name="id" value={booking.id} />
-                        <ActionMenuItem type="submit">Um Bewertung bitten</ActionMenuItem>
-                      </form>
-                    )}
-                    {booking.review.course && (
-                      <form action={requestReviewAction}>
-                        <input type="hidden" name="id" value={booking.id} />
-                        <input type="hidden" name="umfang" value="kurs" />
-                        <ActionMenuItem type="submit">Ganzen Kurs um Bewertung bitten</ActionMenuItem>
-                      </form>
-                    )}
-                    {manages && (
-                      <CancelBookingButton
-                        bookingId={booking.id}
-                        customerName={booking.customerName}
-                        when={booking.when}
-                        hasEmail={booking.hasEmail}
-                        started={booking.started}
-                      />
-                    )}
-                    {manages && booking.cancellableCourse && (
-                      <ActionMenuItem href={`/team/kalender/kurs-absagen?id=${booking.id}`} danger>
-                        Ganzen Kurs absagen
-                      </ActionMenuItem>
-                    )}
-                  </ActionMenu>
-                )}
+                <BookingMenu data={booking.menu} align="left" />
+              </DialogActions>
+            </>
+          )}
+
+          {course && (
+            <>
+              <p className="nums text-fine font-bold">{course.timeLabel}</p>
+              <p className="nums text-base font-semibold leading-snug mt-1">{course.course.title}</p>
+              <p className="text-fine text-slate leading-snug mt-0.5">
+                {[course.part && `${course.part}. Kurstag`, course.staffName, course.course.waitingLabel]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              <div className="max-h-[50vh] overflow-y-auto">
+                <CoursePeople data={course.course.people} open />
+              </div>
+              <DialogActions onClose={() => setSelected(null)}>
+                {course.course.menu && <CourseMenu data={course.course.menu} align="left" />}
               </DialogActions>
             </>
           )}

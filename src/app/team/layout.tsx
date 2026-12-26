@@ -34,6 +34,8 @@ export default async function TeamLayout({ children }: { children: React.ReactNo
             icon: "uhr" as const,
             show: can(user.role, "verfuegbarkeit.eigene"),
           },
+          { href: "/team/suche", label: "Kundensuche", icon: "suche" as const, show: can(user.role, "kalender.ansehen") },
+          { href: "/team/zahlungen", label: "Zahlungen", icon: "zahlung" as const, show: can(user.role, "kalender.ansehen") },
         ],
         [
           { href: "/team/preise", label: "Preise", icon: "preis" as const, show: can(user.role, "preise.verwalten") },
@@ -65,7 +67,7 @@ export default async function TeamLayout({ children }: { children: React.ReactNo
     // und nicht darunter landet.
     return (
       <div className="lg:flex lg:items-start">
-        <TeamNav groups={groups} name={user.name} role={user.role} />
+        <TeamNav groups={groups} name={user.name} />
         <div className="flex-1 min-w-0">{children}</div>
       </div>
     );

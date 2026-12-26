@@ -263,6 +263,7 @@ export async function waitlistsBetween(from: Date, to: Date) {
   return db
     .select({
       id: waitlistEntries.id,
+      lessonTypeId: waitlistEntries.lessonTypeId,
       startsAt: waitlistEntries.startsAt,
       name: waitlistEntries.name,
       phone: waitlistEntries.phone,

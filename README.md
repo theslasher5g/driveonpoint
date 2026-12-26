@@ -32,7 +32,28 @@ wie eine kurzfristige Absage als verrechenbaren Ausfall.
 |---|---|
 | Administration | alles, inklusive Konten und Rollen |
 | Leitung | Kalender aller Mitarbeitenden, Preise, Rabattaktionen |
-| Fahrlehrer | Kalender ansehen, eigene Verfügbarkeit pflegen |
+| Fahrlehrer | Kalender ansehen, eigene Verfügbarkeit pflegen, eigene Termine als bezahlt markieren |
+
+**Werkzeuge für den Alltag** im Team-Bereich:
+
+- **Übersicht** — der laufende oder nächste Termin zuoberst, mit Anruf, SMS
+  „10 Minuten später“ und „nicht erschienen“. Die SMS öffnet sich auf dem
+  eigenen Telefon und geht von der eigenen Nummer aus; die Website
+  verschickt keine.
+- **Kundensuche** — nach Name, Telefonnummer oder Referenz. Findet nur, was
+  noch nicht nach `RETENTION_DAYS` gelöscht ist. Fahrlehrer sehen dort nur
+  ihre eigenen Termine.
+- **Zahlungen** — alle erbrachten Termine und verrechenbaren Ausfälle, die
+  noch nicht bezahlt sind. Ein Tipp auf die Zahlungsart hakt ab. Beträge
+  ändern und Ausfälle erlassen kann nur, wer den Kalender verwaltet. Beim
+  ersten Einsatz gilt alles Vergangene als offen: die Administration hakt es
+  mit „Alte Termine auf einmal abhaken“ gesammelt ab.
+- **Jemand fällt aus** (Knopf im Kalender) — alle Termine einer Person für
+  einen oder mehrere Tage: Vertretung einteilen oder absagen. Zeigt am
+  Schluss, wen man noch anrufen muss, weil keine Mail rausging.
+- **Mail bei Änderungen** — wird ein Termin gebucht, abgesagt oder
+  verschoben, bekommt die Fahrlehrperson eine kurze Mail mit Vornamen und
+  Zeit, ausser sie hat es selbst getan. Jede Person schaltet das unter „Mein Konto“ selbst aus.
 
 ---
 
@@ -660,6 +681,10 @@ npm run dev
 | `npm run dev` | Entwicklungsserver |
 | `npm run build` | Produktionsbau |
 | `npm run typecheck` | Typen prüfen |
+| `npm run pruefen:buchung` | Buchungslogik gegen eine Entwicklungsdatenbank prüfen |
+| `npm run pruefen:kurstage` | Rechnen mit Kursen über mehrere Tage prüfen |
+| `npm run pruefen:simulation` | Viele gleichzeitige Buchungen, Absagen und Umbuchungen durchspielen |
+| `npm run pruefen:team` | Suche, Zahlungen, Mails ans Team und Vertretungen prüfen |
 | `npm run db:generate` | Migration aus dem Schema erzeugen |
 | `npm run db:setup` | Migrationen einspielen, Angebote und erstes Konto anlegen |
 

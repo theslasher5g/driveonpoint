@@ -135,6 +135,15 @@ export function ActionMenuItem({
     danger ? "text-danger hover:bg-danger-tint" : "text-deep hover:bg-deep/6"
   }`;
 
+  // Kein <Link>: der Router soll sms: und tel: gar nicht erst anfassen.
+  if (href && /^(sms|tel):/.test(href)) {
+    return (
+      <a href={href} onClick={onClick} className={className}>
+        {children}
+      </a>
+    );
+  }
+
   if (href) {
     return (
       <Link href={href} onClick={onClick} className={className}>

@@ -89,6 +89,7 @@ export default async function BestaetigtPage({ searchParams }: { searchParams: P
             {[
               ["Lernfahrausweis", "Bei Fahrstunden zwingend. Ohne ihn dürfen wir nicht losfahren."],
               ["Identitätskarte oder Pass", "Bei Kursen zur Kontrolle der Anwesenheit."],
+              ["FABER-PIN", "Beim Nothilfekurs. Sie steht im Brief vom Strassenverkehrsamt."],
               ["Festes Schuhwerk", "Keine Flipflops, keine dicken Sohlen."],
             ].map(([title, body]) => (
               <li key={title} className="border-b border-deep/15 py-4">

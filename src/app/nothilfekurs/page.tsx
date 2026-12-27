@@ -3,6 +3,7 @@ import Link from "next/link";
 import { OfferBookingCard } from "@/components/offer-booking-card";
 import { PageHeader, Section } from "@/components/page-header";
 import { PriceTable } from "@/components/price-table";
+import { FABER_PIN_HINT } from "@/lib/nothilfe";
 import { site } from "@/lib/site";
 
 export const dynamic = "force-dynamic";
@@ -43,15 +44,16 @@ export default function NothilfekursPage() {
       </Section>
 
       <Section title="Organisatorisches">
-        {/* Zweispaltig wie „Was geübt wird“ darüber: sechs kurze Antworten
+        {/* Zweispaltig wie „Was geübt wird“ darüber: sieben kurze Antworten
             untereinander ergaben eine halbe Bildschirmhöhe Leerraum daneben. */}
         <ul className="grid gap-x-10 gap-y-4 sm:grid-cols-2">
           {[
-            ["Ab welchem Alter?", `Ab ${offer.minAge}. Der Ausweis wird erst beim Gesuch für den Lernfahrausweis gebraucht.`],
-            ["Prüfung?", "Keine. Wer durchgehend anwesend ist und mitmacht, bekommt den Ausweis am Ende des Kurses."],
-            ["Wie lange gültig?", "Sechs Jahre. Danach musst du ihn erneuern, falls du ihn noch brauchst."],
+            ["Ab welchem Alter?", `Ab ${offer.minAge}. Du brauchst den Kurs für den Lernfahrausweis.`],
+            ["Prüfung?", "Keine. Wer durchgehend anwesend ist und mitmacht, bekommt den Kurs bestätigt, ab 2027 digital statt auf Papier."],
+            ["FABER-PIN", FABER_PIN_HINT],
+            ["Wie lange gültig?", "Sechs Jahre ab Kursdatum. Ein Ausweis auf Papier von früher bleibt so lange gültig."],
             ["Kleidung", "Bequem. Es wird auf dem Boden gearbeitet."],
-            ["Anerkennung", "Der Ausweis wird in der ganzen Schweiz anerkannt, auch bei anderen Fahrschulen."],
+            ["Anerkennung", "Der Kurs gilt in der ganzen Schweiz, auch wenn du die Fahrstunden anderswo nimmst."],
             ["Abwesenheit", "Verpasst du einen Teil, musst du ihn nachholen. Die Stundenzahl ist vorgeschrieben."],
           ].map(([q, a]) => (
             <li key={q}>
@@ -66,7 +68,7 @@ export default function NothilfekursPage() {
         <div className="max-w-2xl">
           <PriceTable onlySlug="nothilfekurs" />
           <p className="text-fine text-slate mt-5">
-            Inklusive Kursunterlagen und Ausweis. Zahlbar vor Kursbeginn. Für die Ermässigung
+            Inklusive Kursunterlagen und digitaler Bestätigung. Zahlbar vor Kursbeginn. Für die Ermässigung
             bring bitte den Lehrlings-, Studenten- oder IV-Ausweis mit.
           </p>
           <Link href="/buchen?angebot=nothilfekurs" className="btn btn-primary mt-7">

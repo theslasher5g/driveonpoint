@@ -113,6 +113,12 @@ export const site = {
    */
   path: [
     {
+      title: "Gesuch und Sehtest",
+      withUs: false,
+      body: "Zuerst das Gesuch für den Lernfahrausweis beim Strassenverkehrsamt deines Wohnkantons. Von dort bekommst du die FABER-PIN, mit der Sehtest und Nothilfekurs digital bestätigt werden. Den Sehtest machst du bei Optiker oder Augenarzt.",
+      meta: "Beim Strassenverkehrsamt",
+    },
+    {
       title: "Nothilfekurs",
       withUs: true,
       body: "Zehn Stunden lebensrettende Sofortmassnahmen. Pflicht, bevor du zur Theorieprüfung antreten darfst.",
@@ -126,12 +132,6 @@ export const site = {
       withUs: true,
       body: "Vier Blöcke zu zwei Stunden an vier Tagen. Ab 2027 obligatorisch, bevor du dich zur Theorieprüfung anmeldest.",
       meta: "8 Stunden an 4 Tagen",
-    },
-    {
-      title: "Sehtest und Gesuch",
-      withUs: false,
-      body: "Sehtest bei Optiker oder Augenarzt, danach das Gesuch beim Strassenverkehrsamt deines Wohnkantons einreichen.",
-      meta: "Beim Strassenverkehrsamt",
     },
     {
       title: "Theorieprüfung",
@@ -211,7 +211,7 @@ export const site = {
     },
     {
       q: "Muss ich den Nothilfekurs bei euch machen?",
-      a: "Nein. Jeder anerkannte Nothilfeausweis wird akzeptiert, solange er nicht älter als sechs Jahre ist.",
+      a: "Nein. Jeder anerkannte Nothilfekurs zählt, sechs Jahre ab Kursdatum. Kurse ab 2027 bestätigt der Anbieter digital. Ein älterer Ausweis auf Papier bleibt gültig und lässt sich nachträglich digital erfassen.",
     },
     {
       q: "Gibt es eine Ermässigung?",

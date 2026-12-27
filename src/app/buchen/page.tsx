@@ -20,6 +20,7 @@ import { COURSE_SESSIONS_SHOWN } from "@/lib/course-horizon";
 import type { LessonType } from "@/lib/db/schema";
 import { isDayParam, slugParam } from "@/lib/form-input";
 import { withSoftHyphens } from "@/lib/hyphenate";
+import { FABER_PIN_HINT, NOTHILFE_SLUG } from "@/lib/nothilfe";
 import { site } from "@/lib/site";
 import { daysBetween, formatDayLong, formatDayShort, formatChf, todayInZurich, zurichTime } from "@/lib/time";
 import { fullCourseSessions, type FullSession } from "@/lib/waitlist";
@@ -210,6 +211,13 @@ export default async function BuchenPage({ searchParams }: { searchParams: Param
                 Anderen Termin wählen
               </Link>
             </div>
+
+            {lessonType.slug === NOTHILFE_SLUG && (
+              <div className="notice notice-quiet mb-6">
+                <p>{FABER_PIN_HINT}</p>
+                <p className="mt-2">Hier brauchst du die Nummer noch nicht einzutragen.</p>
+              </div>
+            )}
 
             <div className="surface bg-paper p-5 md:p-6">
               <BookingForm

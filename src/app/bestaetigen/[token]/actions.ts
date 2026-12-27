@@ -113,6 +113,7 @@ async function announce(confirmed: Awaited<ReturnType<typeof confirm>>): Promise
           name: lessonTypes.name,
           durationMinutes: lessonTypes.durationMinutes,
           capacity: lessonTypes.capacity,
+          slug: lessonTypes.slug,
         })
         .from(lessonTypes)
         .where(eq(lessonTypes.id, first.lessonTypeId))
@@ -146,6 +147,7 @@ async function announce(confirmed: Awaited<ReturnType<typeof confirm>>): Promise
           durationMinutes,
           priceRappen: first.priceRappen,
           capacity,
+          slug: offering?.slug,
         });
       } else {
         await sendMultiBookingConfirmation({

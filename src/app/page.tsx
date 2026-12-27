@@ -243,7 +243,7 @@ export default async function HomePage() {
         <div className="shell band">
           <div className="md:flex md:items-end md:justify-between md:gap-10">
             <div>
-              <h2 className="text-title max-w-[18ch]">Vom ersten Kurs bis zum Ausweis.</h2>
+              <h2 className="text-title max-w-[18ch]">Vom Gesuch bis zum Ausweis.</h2>
               <p className="text-paper/75 mt-3 max-w-[50ch]">
                 Sieben Schritte, in dieser Reihenfolge. Die meisten brauchen dafür sechs bis zwölf
                 Monate. Die roten machst du mit uns.

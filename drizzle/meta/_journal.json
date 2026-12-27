@@ -141,6 +141,13 @@
       "when": 1798373784700,
       "tag": "0019_ausbildungskarten",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798375033789,
+      "tag": "0020_nothilfe_bestaetigung",
+      "breakpoints": true
     }
   ]
 }

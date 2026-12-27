@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: `Weg zum Führerausweis in ${site.contact.city}`,
-  description: `Nothilfekurs, VKU, Sehtest, Theorieprüfung, Fahrstunden, praktische Prüfung, WAB — die sieben Schritte zum Führerausweis Kategorie B, mit einer Fahrschule in ${site.contact.city}.`,
+  description: `Gesuch, Sehtest, Nothilfekurs, VKU, Theorieprüfung, Fahrstunden, praktische Prüfung, WAB — die sieben Schritte zum Führerausweis Kategorie B, mit einer Fahrschule in ${site.contact.city}.`,
   alternates: { canonical: "/ausbildungsweg" },
 };
 
@@ -19,7 +19,7 @@ export default function AusbildungswegPage() {
       <PageHeader
         title="Der Weg zum Führerausweis"
         lead="Sieben Schritte zum Führerausweis Kategorie B, ob du in Basel-Stadt oder Basel-Landschaft wohnst. Sie bauen aufeinander auf. Wer die Reihenfolge kennt, spart Zeit. Am häufigsten wird der VKU zu spät gebucht."
-        action={{ href: "/buchen", label: "Mit Schritt eins beginnen" }}
+        action={{ href: "/buchen", label: "Termin buchen" }}
       />
 
       <section className="shell band">

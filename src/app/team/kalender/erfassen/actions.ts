@@ -190,6 +190,7 @@ async function createManualBooking(
           durationMinutes: lessonType.durationMinutes,
           priceRappen: priced.finalRappen,
           capacity: lessonType.capacity,
+          slug: lessonType.slug,
           // Kurse: mit Ende und allen Kurstagen in Mail und Kalenderdatei.
           ...(lessonType.capacity > 1 && firstSlot ? { parts: firstSlot.parts } : {}),
         });

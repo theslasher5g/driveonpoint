@@ -3,6 +3,7 @@ import { partLabel, singlePart, type SlotPart } from "./course-parts";
 import { env } from "./env";
 import { buildInvite } from "./ics";
 import { escapeHtml, mailLayout, sendMail, type Mail } from "./mail";
+import { FABER_PIN_HINT, NOTHILFE_SLUG } from "./nothilfe";
 import { telHref } from "./phone";
 import { site } from "./site";
 import { formatDayLong, formatDayShort, formatPrice, zurichDay, zurichTime, zurichToInstant } from "./time";
@@ -34,6 +35,17 @@ function meetingPointHtml(capacity: number): string {
   }
   return `<p style="margin:0 0 8px;font-weight:700;">Kursort</p>
 <p style="margin:0 0 20px;color:#515052;">${escapeHtml(site.contact.street)}, ${escapeHtml(site.contact.zip)} ${escapeHtml(site.contact.city)}</p>`;
+}
+
+/** Was zum Termin mitkommen muss. Bisher nur beim Nothilfekurs die FABER-PIN. */
+function bringLines(slug: string | null | undefined): string[] {
+  return slug === NOTHILFE_SLUG ? [FABER_PIN_HINT, ""] : [];
+}
+
+function bringHtml(slug: string | null | undefined): string {
+  if (slug !== NOTHILFE_SLUG) return "";
+  return `<p style="margin:0 0 8px;font-weight:700;">Mitbringen</p>
+<p style="margin:0 0 20px;color:#515052;">${escapeHtml(FABER_PIN_HINT)}</p>`;
 }
 
 /** Nur ein Kursort taugt als Kalender-Ort; ein Treffpunkt steht erst nach dem Anruf fest. */
@@ -145,6 +157,8 @@ export async function sendBookingConfirmation(details: {
   priceRappen: number;
   /** Ein Platz oder mehrere — entscheidet zwischen Treffpunkt und Kursort. */
   capacity: number;
+  /** Kürzel des Angebots, für den Hinweis zum Mitbringen. */
+  slug?: string | null;
 } & CourseParts): Promise<void> {
   const startsAt = zurichToInstant(details.day, details.time);
   const when = whenLines(startsAt, details);
@@ -165,6 +179,7 @@ export async function sendBookingConfirmation(details: {
     "",
     ...meetingPointLines(details.capacity),
     "",
+    ...bringLines(details.slug),
     "Verschieben oder absagen geht bis 24 Stunden vorher kostenlos:",
     `Verschieben: ${moveUrl}`,
     `Absagen: ${cancelUrl}`,
@@ -190,6 +205,7 @@ export async function sendBookingConfirmation(details: {
       <td style="padding:10px 0;font-weight:700;">${escapeHtml(details.reference)}</td></tr>
 </table>
 ${meetingPointHtml(details.capacity)}
+${bringHtml(details.slug)}
 <p style="margin:0 0 20px;">
   <a href="${escapeHtml(moveUrl)}" style="display:inline-block;background:#FF312E;color:#000103;text-decoration:none;font-weight:700;padding:13px 22px;margin:0 8px 8px 0;">Termin verschieben</a>
   <a href="${escapeHtml(cancelUrl)}" style="display:inline-block;border:2px solid #000103;color:#000103;text-decoration:none;font-weight:700;padding:11px 20px;margin:0 0 8px;">Termin absagen</a>
@@ -659,6 +675,8 @@ export async function sendBookingReminder(details: {
   durationMinutes: number | null;
   /** Ein Platz oder mehrere — entscheidet zwischen Treffpunkt und Kursort. */
   capacity: number;
+  /** Kürzel des Angebots, für den Hinweis zum Mitbringen. */
+  slug?: string | null;
 } & CourseParts): Promise<void> {
   const day = zurichDay(details.startsAt);
   const time = zurichTime(details.startsAt);
@@ -692,6 +710,7 @@ export async function sendBookingReminder(details: {
     "",
     ...meetingPointLines(details.capacity),
     "",
+    ...bringLines(details.slug),
     cancelHint,
     ...(canMove ? [`Verschieben: ${moveUrl}`] : []),
     ...(freeCancellation ? [`Absagen: ${cancelUrl}`] : []),
@@ -705,6 +724,7 @@ export async function sendBookingReminder(details: {
 <p style="margin:0 0 6px;font-weight:700;">${escapeHtml(details.lessonName)}</p>
 <p style="margin:0 0 20px;">${when.map(escapeHtml).join("<br>")}${duration ? ` · ${escapeHtml(duration)}` : ""}<br><span style="color:#515052;font-size:14px;">Referenz ${escapeHtml(details.reference)}</span></p>
 ${meetingPointHtml(details.capacity)}
+${bringHtml(details.slug)}
 <p style="margin:0 0 ${freeCancellation ? "12" : "0"}px;color:#515052;">${escapeHtml(cancelHint)}</p>
 ${
   freeCancellation

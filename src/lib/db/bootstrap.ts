@@ -33,7 +33,7 @@ const OFFERS = [
   {
     slug: "nothilfekurs",
     name: "Nothilfekurs",
-    shortDescription: "10 Stunden, ab 14 Jahren, inklusive Ausweis",
+    shortDescription: "10 Stunden, ab 14 Jahren, inklusive digitaler Bestätigung",
     durationMinutes: 300,
     bufferMinutes: 0,
     priceRappen: 12000,

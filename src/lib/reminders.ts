@@ -50,6 +50,7 @@ export async function sendDueReminders(): Promise<number> {
       name: lessonTypes.name,
       durationMinutes: lessonTypes.durationMinutes,
       capacity: lessonTypes.capacity,
+      slug: lessonTypes.slug,
     })
     .from(lessonTypes);
   const offeringById = new Map(offerings.map((offering) => [offering.id, offering]));
@@ -90,6 +91,7 @@ export async function sendDueReminders(): Promise<number> {
         durationMinutes: offering?.durationMinutes ?? null,
         // Ohne Angebot (gelöscht) im Zweifel als Einzellektion behandeln.
         capacity: offering?.capacity ?? 1,
+        slug: offering?.slug,
         // Kurse: mit Ende und allen Kurstagen.
         ...((offering?.capacity ?? 1) > 1 ? { parts: bookingParts(entry) } : {}),
       });

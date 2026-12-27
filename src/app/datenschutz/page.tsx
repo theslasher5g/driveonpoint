@@ -26,7 +26,7 @@ export default function DatenschutzPage() {
     <>
       <PageHeader
         title="Datenschutz"
-        lead="Kurz gesagt: Wir speichern nur, was für einen Termin nötig ist, geben nichts an Dritte weiter und löschen alles nach 30 Tagen automatisch."
+        lead="Kurz gesagt: Wir speichern nur, was für einen Termin nötig ist, geben nichts an Dritte weiter und löschen deine Angaben nach 30 Tagen automatisch. Einzige Ausnahme ist die Ausbildungskarte, die wir bei Fahrstunden führen und zwei Jahre aufbewahren müssen."
       />
 
       <Section>
@@ -95,6 +95,15 @@ export default function DatenschutzPage() {
               Personenbezug erhalten, damit Auslastung und Umsatz nachvollziehbar bleiben. Davon
               ausgenommen sind Belege, die wir nach Artikel 958f des Obligationenrechts zehn Jahre
               aufbewahren müssen; diese liegen in der Buchhaltung, nicht in dieser Website.
+            </p>
+            <p className="text-slate mt-3">
+              Nimmst du Fahrstunden, führen wir für dich eine Ausbildungskarte. Dazu verpflichtet uns
+              Artikel 15 der Fahrlehrerverordnung. Darauf stehen Name, Telefonnummer, Mailadresse, die
+              erteilten Lektionen mit Datum und Zeit, dein Ausbildungsstand, abgelegte Führerprüfungen
+              und eine kurze Notiz für die nächste Fahrstunde. Einsicht haben deine Fahrlehrpersonen
+              und die Leitung, auf Verlangen auch die kantonale Aufsichtsbehörde. Nach Artikel 16
+              bewahren wir die Karte zwei Jahre auf, gerechnet ab der letzten Lektion oder Prüfung.
+              Danach wird sie automatisch gelöscht.
             </p>
             <p className="text-slate mt-3">
               Einträge auf einer Warteliste löschen wir vollständig, sobald der Kurstermin

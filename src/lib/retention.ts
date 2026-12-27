@@ -7,6 +7,7 @@ import { pruneSessions } from "./auth/session";
 import { pruneRateLimits } from "./rate-limit";
 import { deleteExpiredRequests } from "./reminders";
 import { rememberReviewRequests } from "./reviews";
+import { deleteExpiredStudents, linkBookings } from "./students";
 import { addDays, todayInZurich } from "./time";
 import { pruneWaitlist } from "./waitlist";
 
@@ -31,6 +32,9 @@ const AUDIT_RETENTION_MONTHS = 12;
 export async function purgeExpiredCustomerData(): Promise<number> {
   const now = new Date();
   await rememberReviewRequests(now);
+  // Zuerst an die Ausbildungskarte hängen: ohne Namen liesse sich die Stunde
+  // danach niemandem mehr zuordnen.
+  await linkBookings();
 
   const purged = await db
     .update(bookings)
@@ -82,6 +86,18 @@ async function clearOldAbsenceNotes(): Promise<void> {
     );
 }
 
+/** Ausbildungskarten haben eine eigene, gesetzliche Frist (siehe lib/students.ts). */
+async function purgeStudents(): Promise<void> {
+  const count = await deleteExpiredStudents();
+  if (count > 0) {
+    await db.insert(auditLog).values({
+      action: "ausbildungskarte.frist-abgelaufen",
+      actorLabel: "System",
+      detail: { anzahl: count },
+    });
+  }
+}
+
 async function pruneAuditLog(): Promise<void> {
   await db
     .delete(auditLog)
@@ -98,6 +114,7 @@ export async function runRetention(): Promise<{ bookings: number }> {
   await pruneSessions();
   await pruneRateLimits();
   await clearOldAbsenceNotes();
+  await purgeStudents();
   await pruneAuditLog();
   return { bookings: count };
 }

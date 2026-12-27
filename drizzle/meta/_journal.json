@@ -134,6 +134,13 @@
       "when": 1798243230582,
       "tag": "0018_fahrlehrer_mails",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798373784700,
+      "tag": "0019_ausbildungskarten",
+      "breakpoints": true
     }
   ]
 }

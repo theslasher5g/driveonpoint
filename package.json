@@ -11,6 +11,7 @@
     "pruefen:kurstage": "tsx --tsconfig tsconfig.test.json test/kurstage.ts",
     "pruefen:simulation": "tsx --tsconfig tsconfig.sim.json test/sim/simulation.ts",
     "pruefen:team": "tsx --tsconfig tsconfig.sim.json test/sim/team.ts",
+    "pruefen:karten": "tsx --tsconfig tsconfig.sim.json test/sim/karten.ts",
     "db:generate": "drizzle-kit generate",
     "db:setup": "tsx src/lib/db/setup.ts"
   },

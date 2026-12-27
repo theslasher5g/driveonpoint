@@ -9,6 +9,8 @@ type Props = {
   hint?: string;
   error?: string;
   defaultValue?: string;
+  /** Fremde Nummer, die fehlen darf: kein Pflichtfeld, kein Vorschlag mit der eigenen. */
+  optional?: boolean;
 };
 
 /**
@@ -30,7 +32,7 @@ export function PhoneField(props: Props) {
   return <PhoneInputs key={props.defaultValue ?? ""} {...props} />;
 }
 
-function PhoneInputs({ name = "telefon", label = "Telefonnummer", hint, error, defaultValue }: Props) {
+function PhoneInputs({ name = "telefon", label = "Telefonnummer", hint, error, defaultValue, optional }: Props) {
   const initial = splitPhone(defaultValue);
   const [code, setCode] = useState(initial.code);
   const [number, setNumber] = useState(initial.number);
@@ -73,8 +75,8 @@ function PhoneInputs({ name = "telefon", label = "Telefonnummer", hint, error, d
           name={`${name}-nummer`}
           type="tel"
           inputMode="tel"
-          autoComplete="tel-national"
-          required
+          autoComplete={optional ? "off" : "tel-national"}
+          required={!optional}
           defaultValue={initial.number}
           onChange={(event) => setNumber(event.target.value)}
           placeholder="79 123 45 67"

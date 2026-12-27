@@ -113,7 +113,7 @@ export function TeamNav({
   return (
     <>
       {/* Bis 1024px: Leiste mit Aufklapper */}
-      <div className="lg:hidden sticky top-0 z-50 bg-paper border-b border-rule">
+      <div className="lg:hidden print:hidden sticky top-0 z-50 bg-paper border-b border-rule">
         <div className="shell py-2.5 flex items-center gap-4">
           {brand}
           <button
@@ -136,7 +136,7 @@ export function TeamNav({
       </div>
 
       {/* Ab 1024px: Spalte links, über die volle Höhe, bleibt beim Blättern stehen */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-60 shrink-0 bg-paper border-r border-rule lg:sticky lg:top-0 lg:h-dvh">
+      <aside className="hidden lg:flex print:hidden! lg:flex-col lg:w-60 shrink-0 bg-paper border-r border-rule lg:sticky lg:top-0 lg:h-dvh">
         <div className="px-5 pt-5 pb-6">{brand}</div>
         <div className="flex-1 overflow-y-auto px-3">{nav}</div>
         <div className="border-t border-rule px-3 py-3">{account}</div>

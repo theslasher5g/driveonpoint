@@ -16,6 +16,7 @@ export type SearchHit = {
   email: string | null;
   startsAt: Date;
   lessonName: string;
+  lessonSlug: string | null;
   staffName: string | null;
   reference: string;
   status: string;
@@ -51,6 +52,7 @@ export async function searchCustomers(
         email: bookings.customerEmail,
         ...bookingTimes,
         lessonName: lessonTypes.name,
+        lessonSlug: lessonTypes.slug,
         staffName: staff.name,
         reference: bookings.reference,
         status: bookings.status,
@@ -81,6 +83,7 @@ export async function searchCustomers(
             email: row.email,
             startsAt: row.startsAt,
             lessonName: row.lessonName ?? "Termin",
+            lessonSlug: row.lessonSlug,
             staffName: row.staffName,
             reference: row.reference,
             status: row.status,

@@ -19,6 +19,7 @@ export type SearchResult = {
   /** Woche im Kalender. */
   day: string;
   movable: boolean;
+  card: boolean;
 };
 
 export type SearchState = {
@@ -69,6 +70,7 @@ export async function searchAction(_previous: SearchState, formData: FormData): 
       cancelled,
       day: zurichDay(hit.startsAt),
       movable: manages && !cancelled && hit.startsAt.getTime() > Date.now(),
+      card: !cancelled && hit.status !== "angefragt" && hit.lessonSlug !== "nothilfekurs",
     };
   };
 
@@ -88,6 +90,7 @@ export async function searchAction(_previous: SearchState, formData: FormData): 
       cancelled: false,
       day: zurichDay(entry.startsAt),
       movable: false,
+      card: false,
     })),
   };
 }

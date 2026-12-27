@@ -22,6 +22,7 @@ type Row = {
   customerPhone: string | null;
   reviewConsent: boolean;
   reviewRequestedAt: Date | null;
+  lessonSlug: string | null;
 };
 
 export type Viewer = { id: string; name: string; manages: boolean };
@@ -47,6 +48,8 @@ export function bookingMenuData(entry: Row, viewer: Viewer): BookingMenuData {
     noShow: started && !pending && mine ? (entry.noShowAt ? "markiert" : "offen") : null,
     review: reviewAskable(entry) && mine,
     payment: !pending && mine,
+    // Nothilfe ist kein Fahrunterricht und kommt nicht auf die Karte.
+    card: !pending && mine && entry.lessonSlug !== "nothilfekurs",
     late: soon && mine && entry.customerPhone ? lateSms(entry.customerPhone, entry.customerName, viewer.name) : null,
   };
 }

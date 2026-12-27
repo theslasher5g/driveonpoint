@@ -17,6 +17,8 @@ export type BookingMenuData = {
   noShow: "offen" | "markiert" | null;
   review: boolean;
   payment: boolean;
+  /** Ausbildungskarte öffnen oder anlegen. */
+  card: boolean;
   /** Link für die SMS "Ich komme später"; nur am selben Tag. */
   late: string | null;
 };
@@ -24,7 +26,7 @@ export type BookingMenuData = {
 /** Alles, was mit einem einzelnen Termin oder einer Kursanmeldung geht. */
 export function BookingMenu({ data, align }: { data: BookingMenuData; align?: "left" | "right" }) {
   const { id, manages, started } = data;
-  if (!manages && !data.noShow && !data.review && !data.payment && !data.late) return null;
+  if (!manages && !data.noShow && !data.review && !data.payment && !data.card && !data.late) return null;
   return (
     <ActionMenu label={`Termin von ${data.customerName ?? "Kundschaft"} verwalten`} align={align}>
       {data.late && <ActionMenuItem href={data.late}>SMS: 10 Minuten später</ActionMenuItem>}
@@ -36,6 +38,7 @@ export function BookingMenu({ data, align }: { data: BookingMenuData; align?: "l
           </ActionMenuItem>
         </form>
       )}
+      {data.card && <ActionMenuItem href={`/team/ausbildung/neu?termin=${id}`}>Ausbildungskarte</ActionMenuItem>}
       {data.payment && <ActionMenuItem href={`/team/kalender/zahlung?id=${id}`}>Zahlung</ActionMenuItem>}
       {manages && !started && (
         <ActionMenuItem href={`/team/kalender/verschieben?id=${id}`}>Verschieben</ActionMenuItem>

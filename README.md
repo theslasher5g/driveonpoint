@@ -40,6 +40,14 @@ wie eine kurzfristige Absage als verrechenbaren Ausfall.
   „10 Minuten später“ und „nicht erschienen“. Die SMS öffnet sich auf dem
   eigenen Telefon und geht von der eigenen Nummer aus; die Website
   verschickt keine.
+- **Ausbildungskarten** — eine Karte je Fahrschülerin und Fahrschüler, wie sie
+  Art. 15 der Fahrlehrerverordnung verlangt: Lektionen mit Datum und Zeit,
+  Ausbildungsstand, Prüfungen. Fahrstunden und VKU aus dem Kalender kommen
+  von selbst dazu, erkannt an Name plus Telefonnummer oder Mailadresse.
+  Früheres und Theorie lässt sich nachtragen, die Karte drucken. Angelegt
+  wird sie mit einem Tipp; wer noch keine hat, steht zuoberst in der Liste.
+  Fahrlehrer sehen ihre eigenen Karten und jene, bei denen sie selbst eine
+  Stunde haben. Die Lernziele stehen in `src/lib/training-plan.ts`.
 - **Kundensuche** — nach Name, Telefonnummer oder Referenz. Findet nur, was
   noch nicht nach `RETENTION_DAYS` gelöscht ist. Fahrlehrer sehen dort nur
   ihre eigenen Termine.
@@ -625,7 +633,11 @@ Datenschutzerklärung mitwachsen.
 **Aufbewahrung.** Name, Mailadresse, Telefonnummer und Bemerkung werden
 `RETENTION_DAYS` Tage nach dem Termin automatisch geleert. Der Termin selbst
 bleibt ohne Personenbezug bestehen, damit Auslastung und Umsatz
-nachvollziehbar bleiben. Buchhaltungsbelege unterliegen einer zehnjährigen
+nachvollziehbar bleiben. Ausbildungskarten bleiben zwei Jahre ab der letzten
+Lektion oder Prüfung (Art. 16 Fahrlehrerverordnung, `CARD_RETENTION_MONTHS` in
+`src/lib/students.ts`) und werden dann ebenfalls automatisch gelöscht. Wer
+keine Karte hat, dessen Lektionen lassen sich nach `RETENTION_DAYS` niemandem
+mehr zuordnen. Buchhaltungsbelege unterliegen einer zehnjährigen
 Aufbewahrungspflicht und gehören nicht in diese Anwendung.
 
 ---
@@ -685,6 +697,7 @@ npm run dev
 | `npm run pruefen:kurstage` | Rechnen mit Kursen über mehrere Tage prüfen |
 | `npm run pruefen:simulation` | Viele gleichzeitige Buchungen, Absagen und Umbuchungen durchspielen |
 | `npm run pruefen:team` | Suche, Zahlungen, Mails ans Team und Vertretungen prüfen |
+| `npm run pruefen:karten` | Ausbildungskarten prüfen: Zuordnung, Zugriff, Löschfristen |
 | `npm run db:generate` | Migration aus dem Schema erzeugen |
 | `npm run db:setup` | Migrationen einspielen, Angebote und erstes Konto anlegen |
 

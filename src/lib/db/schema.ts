@@ -15,6 +15,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import type { CourseDay } from "../course-parts";
+import type { Progress, StudentEntryKind } from "../training-plan";
 
 /**
  * admin     — alles, inklusive Mitarbeiterverwaltung
@@ -314,6 +315,55 @@ export const availabilityExceptions = pgTable(
   (t) => [index("availability_exceptions_staff_day_idx").on(t.staffId, t.day)],
 );
 
+/**
+ * Ausbildungskarten: eine je Fahrschülerin und Fahrschüler, vorgeschrieben in
+ * Art. 15 der Fahrlehrerverordnung (erteilte Stunden, Ausbildungsstand,
+ * Prüfungen) und nach Art. 16 zwei Jahre aufzubewahren — länger als die
+ * übrigen Angaben zur Kundschaft. Gelöscht wird in lib/retention.ts.
+ */
+export const students = pgTable(
+  "students",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    name: text("name").notNull(),
+    phone: text("phone"),
+    email: text("email"),
+    /** Wer die Ausbildung hauptsächlich begleitet. */
+    staffId: uuid("staff_id").references(() => staff.id, { onDelete: "set null" }),
+    /** Stufe je Lernziel aus lib/training-plan.ts. */
+    progress: jsonb("progress").$type<Progress>().notNull().default({}),
+    /** Notiz für die nächste Fahrstunde. */
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("students_staff_idx").on(t.staffId)],
+);
+
+/**
+ * Was nicht aus dem Kalender kommt: nachgetragene Lektionen, Theorie und
+ * Prüfungen. Gebuchte Fahrstunden hängen über bookings.studentId an der Karte.
+ */
+export const studentEntries = pgTable(
+  "student_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    studentId: uuid("student_id")
+      .notNull()
+      .references(() => students.id, { onDelete: "cascade" }),
+    kind: text("kind").$type<StudentEntryKind>().notNull(),
+    day: date("day").notNull(),
+    /** Nur bei Lektionen. */
+    startTime: time("start_time"),
+    endTime: time("end_time"),
+    /** Nur bei Prüfungen. */
+    passed: boolean("passed"),
+    staffId: uuid("staff_id").references(() => staff.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("student_entries_student_idx").on(t.studentId, t.day)],
+);
+
 export const bookings = pgTable(
   "bookings",
   {
@@ -332,6 +382,8 @@ export const bookings = pgTable(
     // Alle weiteren Kurstage, wie bei den Regeln (lib/course-parts.ts).
     furtherDays: jsonb("further_days").$type<CourseDay[]>().notNull().default([]),
     status: bookingStatus("status").notNull().default("angefragt"),
+    /** Ausbildungskarte; bleibt auch, wenn die Angaben unten gelöscht sind. */
+    studentId: uuid("student_id").references(() => students.id, { onDelete: "set null" }),
 
     // Personendaten. Werden durch den Aufräumlauf geleert, sobald
     // purgeAfter erreicht ist — der Termin selbst bleibt als Statistik.
@@ -405,6 +457,7 @@ export const bookings = pgTable(
     index("bookings_staff_start_idx").on(t.staffId, t.startsAt),
     index("bookings_purge_idx").on(t.purgeAfter),
     index("bookings_confirm_token_idx").on(t.confirmToken),
+    index("bookings_student_idx").on(t.studentId),
     index("bookings_lesson_start_idx").on(t.lessonTypeId, t.startsAt),
   ],
 );

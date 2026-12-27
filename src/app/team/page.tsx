@@ -21,6 +21,7 @@ import { AutoRefresh } from "@/components/auto-refresh";
 import { BookingMenu, CourseMenu, type BookingMenuData } from "@/components/booking-menu";
 import { CoursePeople } from "@/components/course-people";
 import { customerHistories, describeHistory } from "@/lib/customer-history";
+import { customersWithoutCard } from "@/lib/students";
 import { waitlistsBetween } from "@/lib/waitlist";
 import { toggleNoShowAction } from "./kalender/actions";
 import { bookingMenuData, courseData, groupCourses } from "./kalender/booking-menu-data";
@@ -203,7 +204,11 @@ export default async function TeamDashboard({
   const dayLabel = (day: string) =>
     day === today ? "Heute" : day === addDays(today, 1) ? "Morgen" : formatDayLong(day).replace(/ \d{4}$/, "");
 
-  const attention = problems.length + uncovered.length;
+  // Wessen Angaben bald gelöscht werden, der braucht vorher eine Karte.
+  const cardDeadline = addDays(today, 10);
+  const withoutCard = (await customersWithoutCard(user)).filter((person) => person.purgeDay <= cardDeadline);
+
+  const attention = problems.length + uncovered.length + withoutCard.length;
 
   return (
     <section className="shell band">
@@ -253,6 +258,27 @@ export default async function TeamDashboard({
                   </div>
                 </li>
               ))}
+              {withoutCard.length > 0 && (
+                <li className="px-5 py-3.5 flex gap-3 items-start">
+                  <span className="mt-1.5 w-2.5 h-2.5 rounded-full bg-amber shrink-0" aria-hidden="true" />
+                  <div className="min-w-0 text-fine flex-1 sm:flex sm:items-start sm:justify-between sm:gap-6">
+                    <div>
+                      <p className="font-bold">
+                        {withoutCard.length === 1
+                          ? "Jemand hat noch keine Ausbildungskarte"
+                          : `${withoutCard.length} Personen haben noch keine Ausbildungskarte`}
+                      </p>
+                      <p className="text-slate mt-0.5">
+                        Ihre Angaben werden ab {formatDayLong(withoutCard[0].purgeDay).replace(/ \d{4}$/, "")} gelöscht. Danach
+                        lassen sich die Lektionen nicht mehr zuordnen.
+                      </p>
+                    </div>
+                    <Link href="/team/ausbildung" className="btn btn-outline py-2 px-3.5 text-fine mt-2.5 sm:mt-0 shrink-0">
+                      Karten anlegen
+                    </Link>
+                  </div>
+                </li>
+              )}
               {uncovered.length > 0 && (
                 <li className="px-5 py-3.5 flex gap-3 items-start">
                   <span className="mt-1.5 w-2.5 h-2.5 rounded-full bg-amber shrink-0" aria-hidden="true" />
@@ -476,6 +502,11 @@ function NextCard({
             <a href={telHref(entry.customerPhone)} className="btn btn-primary py-2.5 px-4">
               Anrufen
             </a>
+          )}
+          {menu.card && (
+            <Link href={`/team/ausbildung/neu?termin=${entry.id}`} className="btn btn-outline py-2.5 px-4">
+              Ausbildungskarte
+            </Link>
           )}
           {menu.late && (
             <a href={menu.late} className="btn btn-outline py-2.5 px-4">

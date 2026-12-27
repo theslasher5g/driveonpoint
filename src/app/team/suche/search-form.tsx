@@ -97,6 +97,14 @@ function Results({ title, results, limit }: { title: string; results: SearchResu
                 >
                   Im Kalender
                 </Link>
+                {entry.card && (
+                  <Link
+                    href={`/team/ausbildung/neu?termin=${entry.id}`}
+                    className="font-semibold underline underline-offset-4"
+                  >
+                    Ausbildungskarte
+                  </Link>
+                )}
                 {entry.movable && (
                   <Link
                     href={`/team/kalender/verschieben?id=${entry.id}`}

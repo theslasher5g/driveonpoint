@@ -6,7 +6,7 @@ import { EXAM_LABEL, readCard, totals } from "@/lib/students";
 import { site } from "@/lib/site";
 import { formatDuration, LEVELS, TRAINING_PLAN } from "@/lib/training-plan";
 import { formatDate, todayInZurich } from "@/lib/time";
-import { PrintButton } from "./print-button";
+import { PrintButton } from "@/components/print-button";
 
 export const dynamic = "force-dynamic";
 

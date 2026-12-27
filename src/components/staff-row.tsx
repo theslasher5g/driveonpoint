@@ -141,7 +141,7 @@ export function StaffRow({
                 action={deleteStaffAction}
                 onSubmit={(event) => {
                   const confirmed = window.confirm(
-                    `Konto von ${person.name} endgültig löschen? Künftige Termine werden nach Möglichkeit an eine andere Person übergeben, sonst abgesagt und die Kundschaft um einen neuen Termin gebeten. Das lässt sich nicht rückgängig machen.`,
+                    `Konto von ${person.name} endgültig löschen? Künftige Termine werden nach Möglichkeit an eine andere Person übergeben, sonst abgesagt und die Kundschaft um einen neuen Termin gebeten. Damit fehlen auch die Wochenblätter dieser Person. Sie müssen zwei Jahre aufbewahrt werden: Drucke sie vorher aus, oder schalte nur den Zugang ab. Das Löschen lässt sich nicht rückgängig machen.`,
                   );
                   if (!confirmed) event.preventDefault();
                 }}

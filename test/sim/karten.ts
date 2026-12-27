@@ -1,6 +1,7 @@
 /**
  * Prüflauf für die Ausbildungskarten über die echten Server Actions:
- * Zuordnung, Zugriff, Einträge, Aufbewahrung.
+ * Zuordnung, Zugriff, Einträge, Aufbewahrung. Dazu das Wochenblatt und der
+ * Hinweis auf die FABER-PIN.
  *
  * Aufruf: npm run pruefen:karten
  *
@@ -15,7 +16,10 @@ import { bookingColumns, partsOf } from "@/lib/course-parts";
 import { purgeExpiredCustomerData, runRetention } from "@/lib/retention";
 import { bookingForCard, customersWithoutCard, listStudents, readCard, totals } from "@/lib/students";
 import { TRAINING_ITEMS } from "@/lib/training-plan";
-import { addDays, todayInZurich, zurichToInstant } from "@/lib/time";
+import { addDays, todayInZurich, zurichDay, zurichTime, zurichToInstant, zurichWeekday } from "@/lib/time";
+import { sendBookingConfirmation, sendBookingReminder } from "@/lib/booking-mail";
+import { FABER_PIN_HINT } from "@/lib/nothilfe";
+import { readTeachingDays } from "@/lib/week-sheet";
 import * as karten from "@/app/team/ausbildung/actions";
 import { testkursAnlegen, testkursLoeschen } from "../testkurs";
 import { RedirectSignal } from "./stubs/next-navigation";
@@ -74,6 +78,7 @@ async function main() {
   const anna = await person("anna", "bearbeiter");
   const beat = await person("beat", "bearbeiter");
   const chef = await person("chef", "manager");
+  const dora = await person("dora", "bearbeiter");
 
   const today = todayInZurich();
   type Extra = Partial<typeof bookings.$inferInsert>;
@@ -218,6 +223,55 @@ async function main() {
   check("Löschen: Eintrag nur über die eigene Karte", (await readCard(anna, lenaId))!.lessons.some((lesson) => lesson.entryId === extra.entryId));
   await karten.deleteEntryAction(form({ karte: lenaId, eintrag: extra.entryId! }));
   check("Löschen: Eintrag weg", !(await readCard(anna, lenaId))!.lessons.some((lesson) => lesson.entryId === extra.entryId));
+
+  // --- Wochenblatt ----------------------------------------------------------------------
+  // Eine Woche, die sicher ganz vorbei ist: Montag vor zwei bis drei Wochen.
+  const monday = addDays(today, -14 - ((zurichWeekday(today) + 6) % 7));
+  const on = (offset: number) => addDays(monday, offset);
+  await book(dora, "Woche Eins", on(0), "09:00");
+  await book(dora, "Woche Zwei", on(0), "09:45");
+  await book(dora, "Woche Drei", on(0), "14:00");
+  await book(dora, "Nicht Da", on(1), "09:00", { noShowAt: new Date() });
+  await book(dora, "Abgesagt", on(1), "10:00", { status: "abgesagt" });
+  await book(dora, "Nothilfe", on(1), "13:00", { lessonTypeId: nothilfe.id });
+  // Kurs mit drei Angemeldeten, beginnt in der Vorwoche und endet in dieser.
+  const across = partsOf(on(-2), "18:00", "20:00", [{ offset: 4, start: "18:30", end: "20:30" }]);
+  for (const name of ["Kurs A", "Kurs B", "Kurs C"]) {
+    await book(dora, name, on(-2), "18:00", { lessonTypeId: kurs.id, ...bookingColumns(across) });
+  }
+  // Ohne Namen (nach dem Löschlauf) zählt eine Lektion weiter.
+  await book(dora, "egal", on(6), "23:00", { customerName: null, customerPhone: null, anonymisedAt: new Date() });
+  await book(dora, "Künftig", addDays(today, 3), "09:00");
+  const week = await readTeachingDays(dora.id, on(0), on(6));
+  check("Wochenblatt: sieben Tage ab Montag", week.length === 7 && week[0].day === on(0) && zurichWeekday(week[0].day) === 1);
+  check("Wochenblatt: Montag 135 Minuten Praxis, Anschluss zusammengefasst", week[0].practice === 135 && JSON.stringify(week[0].times.map((time) => `${time.from}-${time.to}`)) === '["09:00-10:30","14:00-14:45"]', week[0]);
+  check("Wochenblatt: ohne Nichterschienene, Abgesagtes und Nothilfe", week[1].practice === 0 && week[1].theory === 0, week[1]);
+  check("Wochenblatt: Kurs aus der Vorwoche zählt am 2. Kurstag, und nur einmal", week[2].theory === 120 && week.reduce((sum, day) => sum + day.theory, 0) === 120, week);
+  check("Wochenblatt: Lektion ohne Namen zählt, Sonntagabend gehört noch dazu", week[6].practice === 45, week[6]);
+  check("Wochenblatt: Künftiges zählt nicht", (await readTeachingDays(dora.id, today, addDays(today, 6))).every((day) => day.practice === 0));
+  as(chef);
+  const forDora = { art: "theorie", tag: on(3), von: "17:00", bis: "18:00", lehrperson: dora.id };
+  check("Nachtrag: Leitung trägt für jemand anderen ein", !!(await entry(forDora)).ok);
+  check("Wochenblatt: Nachtrag zählt bei dieser Person", (await readTeachingDays(dora.id, on(3), on(3)))[0].theory === 60 && (await readTeachingDays(chef.id, on(3), on(3)))[0].theory === 0);
+  check("Nachtrag: unbekannte Lehrperson abgelehnt", !!(await entry({ ...forDora, von: "19:00", bis: "20:00", lehrperson: "00000000-0000-4000-8000-000000000000" })).error);
+  as(anna);
+  await entry({ ...forDora, von: "19:00", bis: "20:00" });
+  check("Nachtrag: Fahrlehrperson trägt nur für sich ein", (await readTeachingDays(dora.id, on(3), on(3)))[0].theory === 60 && (await readTeachingDays(anna.id, on(3), on(3)))[0].theory === 60);
+
+  // --- FABER-PIN in den Mails ----------------------------------------------------------------
+  const sent: { text: string; html: string }[] = [];
+  (globalThis as unknown as { __dopMail: unknown }).__dopMail = {
+    sendMail: async (mail: { text: string; html: string }) => void sent.push(mail),
+  };
+  const soon = new Date(Date.now() + 29 * 3_600_000);
+  for (const slug of ["nothilfekurs", "vku", undefined]) {
+    const common = { to: "x@example.invalid", name: "Test", reference: "AAA-111", cancelToken: "t", lessonName: "Kurs", durationMinutes: 300, capacity: 12, slug };
+    await sendBookingConfirmation({ ...common, day: zurichDay(soon), time: zurichTime(soon), priceRappen: 12000 });
+    await sendBookingReminder({ ...common, startsAt: soon });
+  }
+  const hinted = sent.map((mail) => [mail.text.includes(FABER_PIN_HINT), mail.html.includes(FABER_PIN_HINT)]);
+  check("FABER-PIN: in Bestätigung und Erinnerung, nur beim Nothilfekurs", JSON.stringify(hinted) === JSON.stringify([[true, true], [true, true], ...Array(4).fill([false, false])]), hinted);
+  check("FABER-PIN: Mail ohne leere Lücken", sent.every((mail) => !mail.text.includes("\n\n\n") && !/undefined|null/.test(mail.text + mail.html)));
 
   // --- Aufbewahrung ---------------------------------------------------------------------
   // Nie geöffnete, neue Stunde: muss im selben Lauf zuerst auf die Karte.

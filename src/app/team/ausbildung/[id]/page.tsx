@@ -128,7 +128,12 @@ export default async function KartePage({ params }: { params: Promise<{ id: stri
           <p className="text-slate text-fine mt-3 max-w-[60ch]">
             Für alles, was nicht im Kalender stand, zum Beispiel frühere Fahrstunden oder Theorie.
           </p>
-          <LessonForm cardId={card.id} today={today} />
+          <LessonForm
+            cardId={card.id}
+            today={today}
+            team={team}
+            teacherId={team.some((person) => person.id === card.staffId) ? card.staffId! : user.id}
+          />
         </details>
 
         <h2 id="pruefungen" className="text-section mt-12 mb-4 scroll-mt-24">Prüfungen</h2>

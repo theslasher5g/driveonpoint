@@ -8,6 +8,7 @@ import { bookingParts } from "./course-parts";
 import { phoneKey } from "./customer-history";
 import { db } from "./db";
 import { bookings, lessonTypes, staff, studentEntries, students } from "./db/schema";
+import { NOTHILFE_SLUG } from "./nothilfe";
 import type { Executor } from "./staff-lock";
 import type { Progress, StudentEntryKind } from "./training-plan";
 import { formatDate, minutesSinceMidnight, zurichDay, zurichToInstant } from "./time";
@@ -19,7 +20,7 @@ import { formatDate, minutesSinceMidnight, zurichDay, zurichToInstant } from "./
 export const CARD_RETENTION_MONTHS = 24;
 
 /** Nothilfe ist kein Fahrunterricht und gehört nicht auf die Karte. */
-const NOT_TRAINING = "nothilfekurs";
+const NOT_TRAINING = NOTHILFE_SLUG;
 
 type Viewer = Pick<SessionUser, "id" | "role">;
 

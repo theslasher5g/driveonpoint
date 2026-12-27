@@ -40,6 +40,12 @@ export default async function TeamLayout({ children }: { children: React.ReactNo
             icon: "karte" as const,
             show: can(user.role, "kalender.ansehen"),
           },
+          {
+            href: "/team/wochenblatt",
+            label: "Wochenblatt",
+            icon: "woche" as const,
+            show: can(user.role, "kalender.ansehen"),
+          },
           { href: "/team/suche", label: "Kundensuche", icon: "suche" as const, show: can(user.role, "kalender.ansehen") },
           { href: "/team/zahlungen", label: "Zahlungen", icon: "zahlung" as const, show: can(user.role, "kalender.ansehen") },
         ],

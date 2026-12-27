@@ -217,7 +217,18 @@ export function NoteForm({ cardId, note }: { cardId: string; note: string }) {
   );
 }
 
-export function LessonForm({ cardId, today }: { cardId: string; today: string }) {
+export function LessonForm({
+  cardId,
+  today,
+  team,
+  teacherId,
+}: {
+  cardId: string;
+  today: string;
+  /** Nur für die Leitung; alle anderen tragen eigene Lektionen ein. */
+  team: Person[];
+  teacherId: string;
+}) {
   const [state, action, pending] = useActionState(addEntryAction, {});
   const values = state.values ?? {};
   return (
@@ -250,6 +261,20 @@ export function LessonForm({ cardId, today }: { cardId: string; today: string })
         </label>
         <input id="bis" name="bis" type="time" className="field" required defaultValue={values.bis} />
       </div>
+      {team.length > 0 && (
+        <div>
+          <label className="field-label" htmlFor="lehrperson">
+            Erteilt von
+          </label>
+          <select id="lehrperson" name="lehrperson" className="field" defaultValue={values.lehrperson || teacherId}>
+            {team.map((person) => (
+              <option key={person.id} value={person.id}>
+                {person.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="sm:col-span-2 grid gap-4 justify-items-start">
         <Message state={state} />
         <button type="submit" className="btn btn-outline py-2.5 px-4" disabled={pending}>

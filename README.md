@@ -48,6 +48,11 @@ wie eine kurzfristige Absage als verrechenbaren Ausfall.
   wird sie mit einem Tipp; wer noch keine hat, steht zuoberst in der Liste.
   Fahrlehrer sehen ihre eigenen Karten und jene, bei denen sie selbst eine
   Stunde haben. Die Lernziele stehen in `src/lib/training-plan.ts`.
+- **Wochenblatt** — erteilter Unterricht pro Tag und Woche in Minuten, wie ihn
+  Art. 15 der Fahrlehrerverordnung verlangt. Wird aus Kalender und Karten
+  berechnet, enthält keine Namen der Kundschaft und lässt sich für bis zu zwei
+  Jahre auf einmal drucken. Meldet Tage über neun und über elf Stunden Praxis
+  (Art. 14). Nicht enthalten: die Gesamtarbeitszeitkontrolle für Angestellte.
 - **Kundensuche** — nach Name, Telefonnummer oder Referenz. Findet nur, was
   noch nicht nach `RETENTION_DAYS` gelöscht ist. Fahrlehrer sehen dort nur
   ihre eigenen Termine.
@@ -697,7 +702,7 @@ npm run dev
 | `npm run pruefen:kurstage` | Rechnen mit Kursen über mehrere Tage prüfen |
 | `npm run pruefen:simulation` | Viele gleichzeitige Buchungen, Absagen und Umbuchungen durchspielen |
 | `npm run pruefen:team` | Suche, Zahlungen, Mails ans Team und Vertretungen prüfen |
-| `npm run pruefen:karten` | Ausbildungskarten prüfen: Zuordnung, Zugriff, Löschfristen |
+| `npm run pruefen:karten` | Ausbildungskarten und Wochenblatt prüfen: Zuordnung, Zugriff, Minuten, Löschfristen |
 | `npm run db:generate` | Migration aus dem Schema erzeugen |
 | `npm run db:setup` | Migrationen einspielen, Angebote und erstes Konto anlegen |
 

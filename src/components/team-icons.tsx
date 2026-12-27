@@ -10,6 +10,7 @@ export type TeamIconName =
   | "suche"
   | "zahlung"
   | "karte"
+  | "woche"
   | "preis"
   | "prozent"
   | "personen"
@@ -57,6 +58,12 @@ export function TeamIcon({ name, size = 18 }: { name: TeamIconName; size?: numbe
         <svg {...common}>
           <rect x="5" y="4.5" width="14" height="16" rx="2.5" />
           <path d="M9 4.5V3h6v1.5M8.5 12.5l2.5 2.5 4.5-5" />
+        </svg>
+      );
+    case "woche":
+      return (
+        <svg {...common}>
+          <path d="M4 20V11M9.3 20V6M14.7 20v-6M20 20V8.5" />
         </svg>
       );
     case "suche":

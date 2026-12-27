@@ -233,6 +233,7 @@ export async function addEntryAction(_previous: CardState, formData: FormData): 
     von: text(formData, "von", 5),
     bis: text(formData, "bis", 5),
     resultat: text(formData, "resultat", 20),
+    lehrperson: text(formData, "lehrperson", 36),
   };
   const fail = (error: string): CardState => ({ error, values });
   const card = await readCard(user, studentId);
@@ -245,6 +246,15 @@ export async function addEntryAction(_previous: CardState, formData: FormData): 
   if (values.tag < "2000-01-01") return fail("Bitte prüfe das Datum.");
 
   const exam = kind.startsWith("pruefung-");
+  // Zählt aufs Wochenblatt dieser Person; für andere eintragen darf nur die Leitung.
+  let taughtBy = user.id;
+  if (!exam && values.lehrperson && can(user.role, "verfuegbarkeit.alle")) {
+    const [person] = isUuid(values.lehrperson)
+      ? await db.select({ id: staff.id }).from(staff).where(eq(staff.id, values.lehrperson)).limit(1)
+      : [];
+    if (!person) return fail("Bitte wähle, wer die Lektion erteilt hat.");
+    taughtBy = person.id;
+  }
   if (exam) {
     if (values.resultat !== "bestanden" && values.resultat !== "nicht-bestanden") {
       return fail("Bitte wähle, ob die Prüfung bestanden ist.");
@@ -274,7 +284,7 @@ export async function addEntryAction(_previous: CardState, formData: FormData): 
     startTime: exam ? null : values.von,
     endTime: exam ? null : values.bis,
     passed: exam ? values.resultat === "bestanden" : null,
-    staffId: exam ? null : user.id,
+    staffId: exam ? null : taughtBy,
   });
   await record("ausbildungskarte.eintrag", { id: user.id, label: user.name }, {
     karte: card.id,

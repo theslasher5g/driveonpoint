@@ -7,7 +7,7 @@ import { pruneRateLimits } from "./rate-limit";
 import { deleteExpiredRequests } from "./reminders";
 import { ABSENCE_NOTE_DAYS } from "./retention-period";
 import { rememberReviewRequests } from "./reviews";
-import { deleteExpiredStudents, linkBookings } from "./students";
+import { createDueCards, deleteExpiredStudents, linkBookings } from "./students";
 import { addDays, todayInZurich } from "./time";
 import { pruneWaitlist } from "./waitlist";
 
@@ -86,6 +86,17 @@ async function clearOldAbsenceNotes(): Promise<void> {
     );
 }
 
+async function createCards(): Promise<void> {
+  const count = await createDueCards();
+  if (count > 0) {
+    await db.insert(auditLog).values({
+      action: "ausbildungskarte.angelegt",
+      actorLabel: "System",
+      detail: { anzahl: count },
+    });
+  }
+}
+
 /** Ausbildungskarten laufen ab der letzten Lektion, nicht je Termin (siehe lib/students.ts). */
 async function purgeStudents(): Promise<void> {
   const count = await deleteExpiredStudents();
@@ -106,6 +117,8 @@ async function pruneAuditLog(): Promise<void> {
 
 /** Vollständiger Aufräumlauf, täglich angestossen. */
 export async function runRetention(): Promise<{ bookings: number }> {
+  // Vor dem Löschen: danach fehlen Name und Nummer für die Karte.
+  await createCards();
   const count = await purgeExpiredCustomerData();
   // Eigentlich Sache des stündlichen Laufs; hier nochmals, falls der auf
   // einem Server (noch) nicht eingerichtet ist.

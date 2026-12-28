@@ -384,6 +384,8 @@ export const bookings = pgTable(
     status: bookingStatus("status").notNull().default("angefragt"),
     /** Ausbildungskarte; bleibt auch, wenn die Angaben unten gelöscht sind. */
     studentId: uuid("student_id").references(() => students.id, { onDelete: "set null" }),
+    /** Die Karte dazu wurde von Hand gelöscht: nachts nicht von selbst wieder anlegen. */
+    cardDeleted: boolean("card_deleted").notNull().default(false),
 
     // Personendaten. Werden durch den Aufräumlauf geleert, sobald
     // purgeAfter erreicht ist — der Termin selbst bleibt als Statistik.

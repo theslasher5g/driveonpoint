@@ -14,7 +14,7 @@ import { auditLog, availabilityExceptions, bookings, staff, studentEntries, stud
 import { createBooking, lessonTypeBySlug, moveBooking, newCancelToken, newReference } from "@/lib/booking";
 import { bookingColumns, partsOf } from "@/lib/course-parts";
 import { purgeExpiredCustomerData, runRetention } from "@/lib/retention";
-import { bookingForCard, customersWithoutCard, listStudents, readCard, totals } from "@/lib/students";
+import { bookingForCard, createDueCards, customersWithoutCard, listStudents, readCard, totals } from "@/lib/students";
 import { TRAINING_ITEMS } from "@/lib/training-plan";
 import { addDays, todayInZurich, zurichDay, zurichTime, zurichToInstant, zurichWeekday } from "@/lib/time";
 import { sendBookingConfirmation, sendBookingReminder } from "@/lib/booking-mail";
@@ -334,10 +334,56 @@ async function main() {
   const log = JSON.stringify(await db.select({ detail: auditLog.detail }).from(auditLog).where(inArray(auditLog.actorId, [anna.id, beat.id])));
   check("Protokoll: ohne Namen und Nummern der Kundschaft", !/Lena|Meier|111 22 33|Kreisel/i.test(log), log.slice(0, 300));
   as(chef);
-  await run(() => karten.createMissingAction(form({})));
-  check("Alle anlegen: danach fehlt niemand", (await customersWithoutCard(chef)).filter((entry) => [anna.id, beat.id].includes(entry.staffId ?? "")).length === 0);
   await run(() => karten.deleteStudentAction(form({ karte: lenaId })));
   check("Löschen: Karte weg, Termine bleiben", (await readCard(chef, lenaId)) === null && (await again(planned.id)).status === "bestaetigt" && (await again(planned.id)).studentId === null);
+
+  // --- Von selbst anlegen --------------------------------------------------------------------
+  const emil = await person("emil", "bearbeiter");
+  const status = async () =>
+    Object.fromEntries((await customersWithoutCard(emil)).map((entry) => [entry.name, entry.next]));
+  const cardOf = async (id: string) => (await again(id)).studentId;
+  const yesterday = addDays(today, -1);
+  const solo = await book(emil, "Auto Solo", addDays(today, -3), "09:00", { customerPhone: "+41 79 300 00 01" });
+  const solo2 = await book(emil, "auto  solo", yesterday, "09:00", { customerPhone: "079 300 00 01" });
+  const kid1 = await book(emil, "Auto Kind Eins", addDays(today, -5), "09:00", { customerPhone: "+41 79 300 00 02" });
+  const kid2 = await book(emil, "Auto Kind Zwei", addDays(today, -4), "09:00", { customerPhone: "+41 79 300 00 02" });
+  const silent = await book(emil, "Auto Ohne Kontakt", yesterday, "11:00", { customerPhone: "12" });
+  const absent = await book(emil, "Auto Nicht Da", yesterday, "12:00", { customerPhone: "+41 79 300 00 03", noShowAt: new Date() });
+  const future = await book(emil, "Auto Morgen", addDays(today, 1), "12:00", { customerPhone: "+41 79 300 00 04" });
+  const todays = await book(emil, "Auto Heute", today, "00:00", { customerPhone: "+41 79 300 00 05" });
+  const lapsed = await book(emil, "Auto Abgelaufen", addDays(today, -732), "09:00", { customerPhone: "+41 79 300 00 06", purgeAfter: zurichToInstant(addDays(today, 1), "12:00") });
+  const helper = await book(emil, "Auto Nothilfe", yesterday, "14:00", { customerPhone: "+41 79 300 00 07", lessonTypeId: nothilfe.id });
+  const leaving = await book(emil, "Auto Letzter Tag", addDays(today, -31), "14:00", { customerPhone: "+41 79 300 00 08", purgeAfter: new Date(Date.now() - 1000) });
+  const planNow = await status();
+  check("Automatik: Liste sagt, wie es weitergeht", JSON.stringify(Object.entries(planNow).sort()) === JSON.stringify(Object.entries({ "Auto Solo": "nachts", "Auto Kind Eins": "nachts", "Auto Kind Zwei": "aehnlich", "Auto Ohne Kontakt": "kontakt", "Auto Heute": "nachts", "Auto Letzter Tag": "nachts" }).sort()), planNow);
+
+  await runRetention();
+  const soloCard = await cardOf(solo.id);
+  check("Automatik: eine Karte für beide Stunden, zuständig ist die Fahrlehrperson", !!soloCard && (await cardOf(solo2.id)) === soloCard && (await readCard(emil, soloCard))?.staffId === emil.id);
+  check("Automatik: Geschwister nicht auf dieselbe Karte, das zweite wartet auf das Team", !!(await cardOf(kid1.id)) && (await cardOf(kid2.id)) === null);
+  const without = await Promise.all([silent, absent, future, todays, lapsed, helper].map((row) => cardOf(row.id)));
+  check("Automatik: keine Karte ohne Kontakt, bei Abwesenheit, Geplantem, Heutigem, Abgelaufenem, Nothilfe", without.every((id) => id === null), without);
+  const saved = await again(leaving.id);
+  check("Automatik: Karte entsteht noch vor dem Löschen der Angaben", saved.customerName === null && (await readCard(emil, saved.studentId ?? ""))?.name === "Auto Letzter Tag", saved);
+  const systemLog = await db.select({ detail: auditLog.detail }).from(auditLog).where(sql`${auditLog.action} = 'ausbildungskarte.angelegt' and ${auditLog.actorLabel} = 'System'`);
+  check("Automatik: im Protokoll als System, ohne Namen", systemLog.length > 0 && !/Auto/.test(JSON.stringify(systemLog)), systemLog);
+  check("Automatik: zweiter Lauf legt nichts doppelt an", (await createDueCards()) === 0);
+
+  const auto = await book(emil, "Auto Solo", addDays(today, 5), "09:00", { customerPhone: "+41 79 300 00 01" });
+  await readCard(chef, soloCard!);
+  as(chef);
+  await run(() => karten.deleteStudentAction(form({ karte: soloCard! })));
+  await createDueCards();
+  check("Automatik: gelöschte Karte kommt nicht zurück", (await cardOf(solo.id)) === null && (await status())["Auto Solo"] === "geloescht", await status());
+  await db.update(bookings).set({ startsAt: zurichToInstant(yesterday, "16:00"), endsAt: zurichToInstant(yesterday, "16:45") }).where(eq(bookings.id, auto.id));
+  await createDueCards();
+  check("Automatik: nach einer neuen Stunde wieder eine Karte", !!(await cardOf(auto.id)) && (await cardOf(solo.id)) === (await cardOf(auto.id)));
+
+  as(emil);
+  await run(() => karten.createMissingAction(form({ termin: kid2.id })));
+  check("Sofort anlegen: bei ähnlicher Karte nur über die Prüfung", (await cardOf(kid2.id)) === null);
+  await run(() => karten.createMissingAction(form({ termin: todays.id })));
+  check("Sofort anlegen: ohne auf die Nacht zu warten", !!(await cardOf(todays.id)));
 }
 
 main()

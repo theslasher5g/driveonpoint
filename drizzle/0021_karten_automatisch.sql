@@ -1,0 +1,1 @@
+ALTER TABLE "bookings" ADD COLUMN "card_deleted" boolean DEFAULT false NOT NULL;

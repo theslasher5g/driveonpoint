@@ -1,6 +1,6 @@
 "use server";
 
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { record } from "@/lib/audit";
@@ -101,23 +101,15 @@ export async function createStudentAction(_previous: CardState, formData: FormDa
   redirect(`/team/ausbildung/${id}`);
 }
 
-/** Für alle, die schon Unterricht hatten, auf einmal; ohne Angabe "termin" für die ganze Liste. */
+/** Karte aus der Liste "noch ohne Karte" sofort anlegen, ohne auf die Nacht zu warten. */
 export async function createMissingAction(formData: FormData): Promise<void> {
   const user = await assertPermission("kalender.ansehen");
-  const only = text(formData, "termin", 36);
-  const people = await customersWithoutCard(user);
-  const chosen = only ? people.filter((person) => person.bookingId === only) : people;
-
-  const createdIds: string[] = [];
-  for (const { name, phone, email, staffId } of chosen) {
+  const bookingId = text(formData, "termin", 36);
+  const person = (await customersWithoutCard(user)).find((entry) => entry.bookingId === bookingId);
+  if (person && (person.next === "nachts" || person.next === "geloescht")) {
+    const { name, phone, email, staffId } = person;
     const { id, created } = await createStudent({ name, phone, email, staffId });
-    if (created) createdIds.push(id);
-  }
-  if (createdIds.length > 0) {
-    await record("ausbildungskarte.angelegt", { id: user.id, label: user.name }, {
-      karte: createdIds.length === 1 ? createdIds[0] : undefined,
-      anzahl: createdIds.length,
-    });
+    if (created) await record("ausbildungskarte.angelegt", { id: user.id, label: user.name }, { karte: id });
   }
   revalidatePath("/team/ausbildung");
   revalidatePath("/team");
@@ -319,7 +311,15 @@ export async function deleteStudentAction(formData: FormData): Promise<void> {
   const user = await assertPermission("kalender.verwalten");
   const card = await reachable(user, text(formData, "karte", 36));
   if (card) {
-    await db.delete(students).where(eq(students.id, card.id));
+    await db.transaction(async (tx) => {
+      // Sonst wäre die Karte am nächsten Morgen wieder da. Nur für bisherige
+      // Stunden: kommt die Person wieder, braucht sie auch wieder eine Karte.
+      await tx
+        .update(bookings)
+        .set({ cardDeleted: true })
+        .where(and(eq(bookings.studentId, card.id), lte(bookings.startsAt, new Date())));
+      await tx.delete(students).where(eq(students.id, card.id));
+    });
     await record("ausbildungskarte.geloescht", { id: user.id, label: user.name }, { karte: card.id });
   }
   revalidatePath("/team/ausbildung");

@@ -23,7 +23,7 @@ export function StudentList({ students, total }: { students: StudentItem[]; tota
       <div className="surface bg-paper px-5 py-8 text-center mt-8">
         <p className="font-bold">Noch keine Karten.</p>
         <p className="text-slate text-fine mt-1">
-          Nach der ersten Fahrstunde kannst du hier oder direkt am Termin eine Karte anlegen.
+          Sie entstehen in der Nacht nach der ersten Fahrstunde von selbst.
         </p>
       </div>
     );

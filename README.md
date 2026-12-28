@@ -45,7 +45,11 @@ wie eine kurzfristige Absage als verrechenbaren Ausfall.
   Ausbildungsstand, Prüfungen. Fahrstunden und VKU aus dem Kalender kommen
   von selbst dazu, erkannt an Name plus Telefonnummer oder Mailadresse.
   Früheres und Theorie lässt sich nachtragen, die Karte drucken. Angelegt
-  wird sie mit einem Tipp; wer noch keine hat, steht zuoberst in der Liste.
+  wird sie vom täglichen Aufräumlauf in der Nacht nach der ersten Fahrstunde,
+  auf Wunsch mit einem Tipp auch sofort. Gibt es schon eine ähnliche Karte
+  (gleicher Name, gleiche Nummer oder Mailadresse, etwa bei Geschwistern),
+  entscheidet das Team; diese Personen stehen zuoberst in der Liste. Von Hand
+  gelöschte Karten kommen erst nach einer neuen Fahrstunde wieder.
   Fahrlehrer sehen ihre eigenen Karten und jene, bei denen sie selbst eine
   Stunde haben. Die Lernziele stehen in `src/lib/training-plan.ts`.
 - **Wochenblatt** — erteilter Unterricht pro Tag und Woche in Minuten, wie ihn
@@ -635,18 +639,19 @@ Wird später etwas dazugebaut, das Daten an Dritte gibt — Zahlungsdienst,
 Kartendienst, Statistik, Google-Kalender-Anbindung —, muss die
 Datenschutzerklärung mitwachsen.
 
-**Aufbewahrung.** Name, Mailadresse, Telefonnummer und Bemerkung werden
-zwei Jahre nach dem Termin automatisch geleert (`src/lib/retention-period.ts`).
+**Aufbewahrung.** Name, Mailadresse, Telefonnummer und Bemerkung werden zwei
+Jahre nach dem Termin automatisch geleert (`src/lib/retention-period.ts`).
 Die Frist steht fest im Code, weil sie auch in Datenschutzerklärung, AGB und
 Buchungsformular steht; ein altes `RETENTION_DAYS` in der `.env` hat keine
-Wirkung mehr. Buchungen aus der Zeit der 30-Tage-Frist behalten diese. Der Termin selbst
-bleibt ohne Personenbezug bestehen, damit Auslastung und Umsatz
-nachvollziehbar bleiben. Ausbildungskarten bleiben zwei Jahre ab der letzten
-Lektion oder Prüfung (Art. 16 Fahrlehrerverordnung, `CARD_RETENTION_MONTHS` in
-`src/lib/students.ts`) und werden dann ebenfalls automatisch gelöscht. Wer
-keine Karte hat, dessen Lektionen lassen sich nach dem Leeren niemandem mehr
-zuordnen. Bemerkungen zu Abwesenheiten im Team verschwinden nach 30 Tagen. Buchhaltungsbelege unterliegen einer zehnjährigen
-Aufbewahrungspflicht und gehören nicht in diese Anwendung.
+Wirkung mehr. Buchungen aus der Zeit der 30-Tage-Frist behalten diese. Der
+Termin selbst bleibt ohne Personenbezug bestehen, damit Auslastung und
+Umsatz nachvollziehbar bleiben. Ausbildungskarten bleiben zwei Jahre ab der
+letzten Lektion oder Prüfung (Art. 16 Fahrlehrerverordnung,
+`CARD_RETENTION_MONTHS` in `src/lib/students.ts`) und werden dann ebenfalls
+automatisch gelöscht. Wer keine Karte hat, dessen Lektionen lassen sich nach
+dem Leeren niemandem mehr zuordnen. Bemerkungen zu Abwesenheiten im Team
+verschwinden nach 30 Tagen. Buchhaltungsbelege unterliegen einer
+zehnjährigen Aufbewahrungspflicht und gehören nicht in diese Anwendung.
 
 ---
 

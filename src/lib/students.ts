@@ -1,6 +1,6 @@
 import "server-only";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { and, asc, eq, inArray, isNull, lte, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { can } from "./auth/permissions";
 import type { SessionUser } from "./auth/session";
 import { bookingTimes, isConfirmed } from "./booking";
@@ -11,7 +11,7 @@ import { bookings, lessonTypes, staff, studentEntries, students } from "./db/sch
 import { NOTHILFE_SLUG } from "./nothilfe";
 import type { Executor } from "./staff-lock";
 import type { Progress, StudentEntryKind } from "./training-plan";
-import { formatDate, minutesSinceMidnight, zurichDay, zurichToInstant } from "./time";
+import { formatDate, minutesSinceMidnight, todayInZurich, zurichDay, zurichToInstant } from "./time";
 
 /**
  * So lange nach der letzten Lektion oder Prüfung bleibt eine Karte bestehen:
@@ -194,10 +194,19 @@ export type WithoutCard = {
   lessons: number;
   /** Ab diesem Tag sind Name und Nummer der ältesten Lektion gelöscht. */
   purgeDay: string;
+  /**
+   * Wie es weitergeht: "nachts" entsteht die Karte von selbst. Sonst braucht
+   * es das Team: es gibt schon eine ähnliche Karte, die Karte wurde von Hand
+   * gelöscht, oder Nummer und Mailadresse fehlen.
+   */
+  next: "nachts" | "aehnlich" | "geloescht" | "kontakt";
 };
 
-/** Wer schon Fahrunterricht hatte, aber noch keine Karte hat. */
-export async function customersWithoutCard(viewer: Viewer): Promise<WithoutCard[]> {
+/**
+ * Wer schon Fahrunterricht hatte, aber noch keine Karte hat. Ohne viewer alle
+ * Personen, für den nächtlichen Lauf.
+ */
+export async function customersWithoutCard(viewer: Viewer | null, until = new Date()): Promise<WithoutCard[]> {
   await linkBookings();
   const rows = await db
     .select({
@@ -207,6 +216,7 @@ export async function customersWithoutCard(viewer: Viewer): Promise<WithoutCard[
       phone: bookings.customerPhone,
       email: bookings.customerEmail,
       purgeAfter: bookings.purgeAfter,
+      cardDeleted: bookings.cardDeleted,
     })
     .from(bookings)
     .innerJoin(lessonTypes, eq(lessonTypes.id, bookings.lessonTypeId))
@@ -217,13 +227,18 @@ export async function customersWithoutCard(viewer: Viewer): Promise<WithoutCard[
         isNull(bookings.anonymisedAt),
         isNull(bookings.noShowAt),
         eq(lessonTypes.capacity, 1),
-        lte(bookings.startsAt, new Date()),
-        can(viewer.role, "verfuegbarkeit.alle") ? undefined : eq(bookings.staffId, viewer.id),
+        lt(bookings.startsAt, until),
+        // Älteres braucht keine Karte mehr. Sonst käme eine eben abgelaufene
+        // zurück, solange der Termin selbst noch einen Tag länger lesbar ist.
+        sql`${bookings.startsAt} > now() - make_interval(months => ${CARD_RETENTION_MONTHS})`,
+        !viewer || can(viewer.role, "verfuegbarkeit.alle") ? undefined : eq(bookings.staffId, viewer.id),
       ),
     )
     .orderBy(asc(bookings.startsAt));
 
-  const people: WithoutCard[] = [];
+  if (rows.length === 0) return [];
+
+  const people: (Omit<WithoutCard, "next"> & { cardDeleted: boolean })[] = [];
   for (const row of rows) {
     if (!row.name) continue;
     const day = zurichDay(row.purgeAfter);
@@ -234,12 +249,63 @@ export async function customersWithoutCard(viewer: Viewer): Promise<WithoutCard[
       known.staffId = row.staffId;
       known.bookingId = row.bookingId;
       if (day < known.purgeDay) known.purgeDay = day;
+      if (!row.cardDeleted) known.cardDeleted = false;
     } else {
       const { purgeAfter: _purgeAfter, ...person } = row;
       people.push({ ...person, name: row.name, lessons: 1, purgeDay: day });
     }
   }
-  return people.sort((a, b) => a.purgeDay.localeCompare(b.purgeDay));
+  people.sort((a, b) => a.purgeDay.localeCompare(b.purgeDay));
+
+  // Wer in dieser Liste weiter oben steht, bekommt zuerst eine Karte und zählt
+  // deshalb für die Folgenden schon mit.
+  const cards: Identity[] = await db
+    .select({ name: students.name, phone: students.phone, email: students.email })
+    .from(students);
+  return people.map(({ cardDeleted, ...person }) => {
+    const next = !phoneKey(person.phone) && !emailKey(person.email)
+      ? "kontakt"
+      : cards.some((card) => alike(card, person))
+        ? "aehnlich"
+        : cardDeleted
+          ? "geloescht"
+          : "nachts";
+    if (next === "nachts") cards.push(person);
+    return { ...person, next };
+  });
+}
+
+/** Könnte dieselbe Person sein, ist aber nicht sicher: Tippfehler im Namen, neue Nummer oder Geschwister. */
+function alike(a: Identity, b: Identity): boolean {
+  const phone = phoneKey(a.phone);
+  const email = emailKey(a.email);
+  return (
+    nameKey(a.name) === nameKey(b.name) ||
+    (!!phone && phone === phoneKey(b.phone)) ||
+    (!!email && email === emailKey(b.email))
+  );
+}
+
+/**
+ * Nachts: Karten für alle, die bis gestern ihre erste Fahrstunde hatten.
+ * Nicht gleich nach der Stunde, damit bis zum Abend "nicht erschienen"
+ * eingetragen werden kann. Unklare Fälle bleiben in der Liste stehen; dort
+ * entscheidet das Team.
+ */
+export async function createDueCards(): Promise<number> {
+  const midnight = zurichToInstant(todayInZurich(), "00:00");
+  const due = (await customersWithoutCard(null, midnight)).filter((person) => person.next === "nachts");
+  let count = 0;
+  for (const { name, phone, email, staffId } of due) {
+    try {
+      const { created } = await createStudent({ name, phone, email, staffId });
+      if (created) count += 1;
+    } catch (error) {
+      // Eine einzelne Karte darf den Löschlauf danach nicht aufhalten.
+      console.error("Ausbildungskarte konnte nicht angelegt werden:", error);
+    }
+  }
+  return count;
 }
 
 // --- Lesen -----------------------------------------------------------------------

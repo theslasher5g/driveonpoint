@@ -148,6 +148,13 @@
       "when": 1798375033789,
       "tag": "0020_nothilfe_bestaetigung",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798444943481,
+      "tag": "0021_karten_automatisch",
+      "breakpoints": true
     }
   ]
 }

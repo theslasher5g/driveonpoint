@@ -204,9 +204,12 @@ export default async function TeamDashboard({
   const dayLabel = (day: string) =>
     day === today ? "Heute" : day === addDays(today, 1) ? "Morgen" : formatDayLong(day).replace(/ \d{4}$/, "");
 
-  // Wessen Angaben bald gelöscht werden, der braucht vorher eine Karte.
+  // Wessen Angaben bald gelöscht werden, der braucht vorher eine Karte. Die
+  // meisten entstehen nachts von selbst; hier stehen nur die unklaren Fälle.
   const cardDeadline = addDays(today, 10);
-  const withoutCard = (await customersWithoutCard(user)).filter((person) => person.purgeDay <= cardDeadline);
+  const withoutCard = (await customersWithoutCard(user)).filter(
+    (person) => person.next !== "nachts" && person.purgeDay <= cardDeadline,
+  );
 
   const attention = problems.length + uncovered.length + withoutCard.length;
 

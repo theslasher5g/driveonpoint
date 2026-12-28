@@ -1,6 +1,6 @@
 import "server-only";
 import { randomBytes } from "node:crypto";
-import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import {
   availabilityExceptions,
@@ -32,6 +32,7 @@ import {
   type SlotPart,
 } from "./course-parts";
 import { subtract, type Interval } from "./intervals";
+import { CUSTOMER_RETENTION_DAYS, FORMER_RETENTION_DAYS } from "./retention-period";
 import { lockStaff, type Executor, type Tx } from "./staff-lock";
 import {
   addDays,
@@ -802,6 +803,22 @@ async function stillOffered(
 const NOT_FREE = "Dieser Termin ist nicht mehr frei. Bitte wähle einen anderen.";
 const JUST_TAKEN = "Dieser Termin wurde eben vergeben. Bitte wähle einen anderen.";
 
+/** Ab hier läuft die Aufbewahrungsfrist: ab dem letzten Kurstag, frühestens ab jetzt. */
+const keptFrom = (parts: SlotPart[]) => new Date(Math.max(lastEnd(parts).getTime(), Date.now()));
+
+/**
+ * Neues Löschdatum beim Verschieben. Eine Buchung aus der Zeit der
+ * 30-Tage-Frist behält diese. Erkennbar ist sie am Abstand zwischen Termin und
+ * Löschdatum: höchstens 30 Tage plus Kursdauer statt rund zwei Jahre.
+ */
+export function purgeAfterMove(parts: SlotPart[]) {
+  return sql`${keptFrom(parts).toISOString()}::timestamptz + case
+    when ${bookings.purgeAfter} - ${bookings.startsAt} < interval '1 year'
+    then make_interval(days => ${FORMER_RETENTION_DAYS})
+    else make_interval(days => ${CUSTOMER_RETENTION_DAYS})
+  end`;
+}
+
 /**
  * Verlegt einen bestehenden Termin — Referenz, Absagelink und Kundendaten
  * bleiben. Prüft unter derselben Sperre wie eine neue Buchung, damit zwei
@@ -814,7 +831,6 @@ export async function moveBooking(input: {
   startsAt: Date;
   /** Kurse: alle Kurstage aus dem gewählten Kurstermin (Slot). */
   parts?: SlotPart[];
-  retentionDays: number;
   /** Verschiebt die Fahrschule, darf die Kundschaft danach kostenlos absagen. */
   movedBy: "kundschaft" | "fahrschule";
   /**
@@ -832,9 +848,6 @@ export async function moveBooking(input: {
   const parts = input.parts ?? [
     singlePart(input.startsAt, new Date(input.startsAt.getTime() + input.lessonType.durationMinutes * 60_000)),
   ];
-  const purgeAfter = new Date(
-    Math.max(lastEnd(parts).getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
-  );
 
   try {
     return await db.transaction(async (tx) => {
@@ -855,7 +868,7 @@ export async function moveBooking(input: {
         .set({
           staffId: input.staffId,
           ...bookingColumns(parts),
-          purgeAfter,
+          purgeAfter: purgeAfterMove(parts),
           reminderSentAt: null,
           followupRemindedDay: null,
           noShowAt: null,
@@ -898,7 +911,6 @@ export async function createBooking(input: {
   customerNote?: string;
   priceRappen: number;
   promotionLabel?: string | null;
-  retentionDays: number;
   /**
    * Online-Buchung: der Termin bleibt "angefragt", bis der Link in der Mail
    * angeklickt ist. Ohne diese Angabe (im Team erfasst) gilt er sofort.
@@ -921,9 +933,7 @@ export async function createBooking(input: {
   const mustBeOffered = input.mustBeOffered ?? input.confirmation !== undefined;
   const cancelToken = newCancelToken();
   // Aufbewahrt wird ab dem letzten Kurstag.
-  const purgeAfter = new Date(
-    Math.max(lastEnd(parts).getTime(), Date.now()) + input.retentionDays * 24 * 60 * 60 * 1000,
-  );
+  const purgeAfter = new Date(keptFrom(parts).getTime() + CUSTOMER_RETENTION_DAYS * 24 * 60 * 60 * 1000);
 
   const save = (reference: string) =>
     db.transaction(async (tx) => {

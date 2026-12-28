@@ -472,7 +472,7 @@ export async function renderAccountingPdf(
           bezahlt wurde — bezahlt wird per TWINT, Karte oder Rechnung ausserhalb der Website. Für
           die Steuererklärung gehört dieser Auszug mit den tatsächlichen Zahlungseingängen
           abgeglichen. Belege sind nach Artikel 958f OR zehn Jahre aufzubewahren; die Website
-          selbst löscht die Personendaten der Kundschaft schon nach 30 Tagen — dieses Journal
+          selbst löscht die Personendaten der Kundschaft nach zwei Jahren — dieses Journal
           enthält deshalb bewusst keine.
         </Text>
 

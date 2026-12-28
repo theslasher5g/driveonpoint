@@ -2,10 +2,10 @@ import "server-only";
 import { and, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import { db } from "./db";
 import { auditLog, availabilityExceptions, bookings } from "./db/schema";
-import { env } from "./env";
 import { pruneSessions } from "./auth/session";
 import { pruneRateLimits } from "./rate-limit";
 import { deleteExpiredRequests } from "./reminders";
+import { ABSENCE_NOTE_DAYS } from "./retention-period";
 import { rememberReviewRequests } from "./reviews";
 import { deleteExpiredStudents, linkBookings } from "./students";
 import { addDays, todayInZurich } from "./time";
@@ -70,8 +70,8 @@ export async function purgeExpiredCustomerData(): Promise<number> {
 
 /**
  * Bemerkungen zu vergangenen Abwesenheiten („Arzttermin“, „Operation“) können
- * Gesundheitsdaten sein. Nach derselben Frist wie bei den Kundendaten
- * verschwindet der Text; die Zeile selbst bleibt, der Kalender zeigt weiterhin,
+ * Gesundheitsdaten sein. Deshalb verschwindet der Text viel früher als die
+ * Kundendaten; die Zeile selbst bleibt, der Kalender zeigt weiterhin,
  * wann jemand abwesend war.
  */
 async function clearOldAbsenceNotes(): Promise<void> {
@@ -81,12 +81,12 @@ async function clearOldAbsenceNotes(): Promise<void> {
     .where(
       and(
         isNotNull(availabilityExceptions.note),
-        lt(availabilityExceptions.day, addDays(todayInZurich(), -env.retentionDays)),
+        lt(availabilityExceptions.day, addDays(todayInZurich(), -ABSENCE_NOTE_DAYS)),
       ),
     );
 }
 
-/** Ausbildungskarten haben eine eigene, gesetzliche Frist (siehe lib/students.ts). */
+/** Ausbildungskarten laufen ab der letzten Lektion, nicht je Termin (siehe lib/students.ts). */
 async function purgeStudents(): Promise<void> {
   const count = await deleteExpiredStudents();
   if (count > 0) {

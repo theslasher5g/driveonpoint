@@ -80,7 +80,7 @@ export default async function BuchhaltungPage({ searchParams }: { searchParams: 
             Zahlungen
           </Link>
           . Belege zehn Jahre aufbewahren (Art. 958f
-          OR); die Website selbst löscht Personendaten bereits nach 30 Tagen.
+          OR); die Website selbst löscht Personendaten nach zwei Jahren.
         </p>
 
         {/* Monate */}

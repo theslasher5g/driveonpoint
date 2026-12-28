@@ -8,7 +8,7 @@ import { bookings } from "./db/schema";
  *
  * Erkannt wird die Kundschaft an der Mailadresse oder an der Telefonnummer
  * (die letzten neun Ziffern, damit "079 …" und "+41 79 …" dieselbe Nummer
- * sind). Ein Konto gibt es nicht. Personendaten werden 30 Tage nach dem
+ * sind). Ein Konto gibt es nicht. Personendaten werden zwei Jahre nach dem
  * Termin gelöscht, deshalb reicht die Historie nur so weit zurück.
  */
 export type CustomerHistory = {

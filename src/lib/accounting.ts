@@ -9,8 +9,8 @@ import { zurichDay, zurichTime, zurichToInstant } from "./time";
  * Auszüge für die Steuererklärung.
  *
  * Bewusst ohne jede Angabe zur Kundschaft: gelesen werden nur Datum, Angebot,
- * Fahrlehrerin und Betrag — also genau die Felder, die den Aufräumlauf nach
- * 30 Tagen überleben (siehe retention.ts). Ein Auszug sieht deshalb für einen
+ * Fahrlehrerin und Betrag — also genau die Felder, die den Aufräumlauf
+ * überleben (siehe retention.ts). Ein Auszug sieht deshalb für einen
  * frischen und einen längst anonymisierten Termin gleich aus, und die
  * Buchhaltung braucht die Personendaten gar nicht erst.
  *

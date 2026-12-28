@@ -18,7 +18,6 @@ import {
   sendMultiBookingConfirmation,
   type BookedAppointment,
 } from "@/lib/booking-mail";
-import { env } from "@/lib/env";
 import { phoneNumber } from "@/lib/form-input";
 import { rawPhoneFrom } from "@/lib/phone";
 import { notifyStaff } from "@/lib/staff-notify";
@@ -148,7 +147,6 @@ async function createManualBooking(
           customerNote: input.bemerkung,
           priceRappen: priced.finalRappen,
           promotionLabel: priced.promotion?.label ?? null,
-          retentionDays: env.retentionDays,
           reviewConsent: formData.get("bewertung") === "ja",
           mustBeOffered: true,
         })

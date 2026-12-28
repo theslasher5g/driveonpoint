@@ -10,8 +10,8 @@
  */
 import { eq, inArray, like, sql } from "drizzle-orm";
 import { db, pool } from "@/lib/db";
-import { auditLog, bookings, staff, studentEntries, students } from "@/lib/db/schema";
-import { lessonTypeBySlug, newCancelToken, newReference } from "@/lib/booking";
+import { auditLog, availabilityExceptions, bookings, staff, studentEntries, students } from "@/lib/db/schema";
+import { createBooking, lessonTypeBySlug, moveBooking, newCancelToken, newReference } from "@/lib/booking";
 import { bookingColumns, partsOf } from "@/lib/course-parts";
 import { purgeExpiredCustomerData, runRetention } from "@/lib/retention";
 import { bookingForCard, customersWithoutCard, listStudents, readCard, totals } from "@/lib/students";
@@ -273,6 +273,36 @@ async function main() {
   check("FABER-PIN: in Bestätigung und Erinnerung, nur beim Nothilfekurs", JSON.stringify(hinted) === JSON.stringify([[true, true], [true, true], ...Array(4).fill([false, false])]), hinted);
   check("FABER-PIN: Mail ohne leere Lücken", sent.every((mail) => !mail.text.includes("\n\n\n") && !/undefined|null/.test(mail.text + mail.html)));
 
+  // --- Frist der Kundendaten: zwei Jahre, frühere Buchungen 30 Tage ------------------------------
+  const daysKept = (row: { startsAt: Date; purgeAfter: Date }) =>
+    Math.round((row.purgeAfter.getTime() - row.startsAt.getTime()) / 86_400_000);
+  const made = await createBooking({
+    lessonType: fahrstunde,
+    staffId: dora.id,
+    startsAt: zurichToInstant(addDays(today, 10), "09:00"),
+    customerName: "Neu Gebucht",
+    customerEmail: "",
+    customerPhone: "+41 79 000 11 22",
+    priceRappen: 9000,
+  });
+  const fresh = "reference" in made ? (await db.select().from(bookings).where(eq(bookings.reference, made.reference)))[0] : null;
+  check("Frist: neue Buchung bleibt zwei Jahre", !!fresh && daysKept(fresh) === 731, made);
+  const former = await book(dora, "Früher Gebucht", addDays(today, 11), "09:00");
+  for (const [row, time, kept] of [[fresh!, "13:00", 731], [former, "15:00", 30]] as const) {
+    const result = await moveBooking({
+      bookingId: row.id,
+      lessonType: fahrstunde,
+      staffId: dora.id,
+      startsAt: zurichToInstant(addDays(today, 20), time),
+      movedBy: "fahrschule",
+    });
+    const after = await again(row.id);
+    check(`Frist: verschoben bleibt es bei ${kept} Tagen`, "ok" in result && daysKept(after) === kept && zurichDay(after.startsAt) === addDays(today, 20), { result, after: after.purgeAfter });
+  }
+  for (const back of [40, 20]) {
+    await db.insert(availabilityExceptions).values({ staffId: dora.id, day: addDays(today, -back), startTime: "08:00", endTime: "09:00", available: false, note: `${MARK} Arzt` });
+  }
+
   // --- Aufbewahrung ---------------------------------------------------------------------
   // Nie geöffnete, neue Stunde: muss im selben Lauf zuerst auf die Karte.
   const late = await book(anna, "Lena Meier", addDays(today, -31), "15:00");
@@ -294,6 +324,8 @@ async function main() {
   const [over] = await db.insert(students).values({ name: `${MARK} abgelaufen`, staffId: anna.id, createdAt: back(40) }).returning();
   const overBooking = await book(anna, "egal", addDays(today, -760), "09:00", { studentId: over.id, customerName: null, customerPhone: null, anonymisedAt: new Date() });
   await runRetention();
+  const notes = await db.select({ day: availabilityExceptions.day, note: availabilityExceptions.note }).from(availabilityExceptions).where(eq(availabilityExceptions.staffId, dora.id));
+  check("Frist: Abwesenheitsnotizen weiterhin nach 30 Tagen weg", notes.length === 2 && notes.every((entry) => (entry.note === null) === (entry.day === addDays(today, -40))), notes);
   const left = (await db.select({ id: students.id }).from(students).where(like(students.name, `${MARK}%`))).map((entry) => entry.id);
   check("Frist: nach zwei Jahren gelöscht, vorher nicht", same(left, [recent.id, lesson.id]), { left, expired: expired.id });
   check("Frist: Termin bleibt namenlos bestehen", (await again(overBooking.id)).studentId === null && (await again(oldBooking.id)).studentId === lesson.id);

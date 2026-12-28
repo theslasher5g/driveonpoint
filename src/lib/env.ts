@@ -51,9 +51,6 @@ export const env = {
   get cronSecret(): string {
     return secret("CRON_SECRET");
   },
-  get retentionDays(): number {
-    return number("RETENTION_DAYS", 30);
-  },
   get trustProxyHops(): number {
     return number("TRUST_PROXY_HOPS", 1);
   },

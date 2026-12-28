@@ -142,8 +142,7 @@ export function TermsField({ error, checked }: { error?: string; checked: boolea
           <Link href="/datenschutz" className="font-semibold underline underline-offset-4">
             Datenschutzerklärung
           </Link>{" "}
-          gelesen. Meine Angaben werden 30 Tage nach dem Termin gelöscht, die Ausbildungskarte zu
-          Fahrstunden nach zwei Jahren.
+          gelesen. Meine Angaben werden zwei Jahre nach meinem letzten Termin gelöscht.
         </span>
       </label>
       <Hint name="agb" error={error} />

@@ -65,7 +65,7 @@ const CLAUSES = [
   },
   {
     title: "Datenschutz",
-    body: "Personendaten werden ausschliesslich zur Abwicklung der Buchung bearbeitet und nach 30 Tagen automatisch gelöscht. Die gesetzlich vorgeschriebene Ausbildungskarte zu den Fahrstunden bewahren wir zwei Jahre auf. Einzelheiten stehen in der Datenschutzerklärung.",
+    body: "Personendaten bearbeiten wir, um deine Buchung abzuwickeln und die Ausbildungskarte zu führen, die das Gesetz bei Fahrstunden verlangt. Zwei Jahre nach deinem letzten Termin werden sie automatisch gelöscht. Einzelheiten stehen in der Datenschutzerklärung.",
   },
   {
     title: "Anwendbares Recht und Gerichtsstand",

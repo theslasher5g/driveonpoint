@@ -149,7 +149,6 @@ async function book(
     customerNote: undefined,
     priceRappen: lessonType.priceRappen,
     promotionLabel: null,
-    retentionDays: 30,
   });
   return "error" in result
     ? { ok: false, message: result.error }
@@ -425,7 +424,6 @@ async function main() {
     customerEmail: "pruefstand@example.invalid",
     customerPhone: "079 000 00 00",
     priceRappen: fahrstunde.priceRappen,
-    retentionDays: 30,
     confirmation: { token: tokenI, expiresAt: new Date(Date.now() + 60 * 60_000) },
   });
   check("unbestätigte Buchung wird angelegt", "error" in anfrage, false);
@@ -679,7 +677,6 @@ async function main() {
     lessonType: fahrstunde,
     staffId: personB.id,
     startsAt: elf.startsAt,
-    retentionDays: 30,
     movedBy: "fahrschule",
   });
   check("P1 von 10 auf 11 Uhr verschoben", "ok" in verschoben, true);
@@ -696,7 +693,6 @@ async function main() {
     lessonType: fahrstunde,
     staffId: personB.id,
     startsAt: elf.startsAt,
-    retentionDays: 30,
     movedBy: "fahrschule",
   });
   check("P2 auf das belegte 11 Uhr wird abgewiesen", "error" in kollision, true);
@@ -938,7 +934,6 @@ async function main() {
     customerEmail: "",
     customerPhone: "079 000 00 00",
     priceRappen: 0,
-    retentionDays: 30,
   });
   check("Fahrstunde im Kursfenster direkt angelegt", "reference" in direkt, true);
   const vkuU2 = await findSlots({ lessonType: vku, fromDay: tagU2, days: 1, staffId: personC.id });
@@ -1051,7 +1046,6 @@ async function main() {
     customerEmail: "",
     customerPhone: "079 000 00 00",
     priceRappen: 0,
-    retentionDays: 30,
   });
   const anmeldungW = "reference" in erstellt ? { ok: true, message: erstellt.reference } : { ok: false, message: "" };
   check("Anmeldung für den zweitägigen Kurs", anmeldungW.ok, true);
@@ -1073,7 +1067,6 @@ async function main() {
     customerEmail: "",
     customerPhone: "079 000 00 00",
     priceRappen: 0,
-    retentionDays: 30,
   });
   check("Fahrstunde am 2. Kurstag wird auch in der letzten Prüfung abgewiesen", "error" in fahrImZweiten, true);
 
@@ -1133,7 +1126,6 @@ async function main() {
     customerEmail: "",
     customerPhone: "079 000 00 00",
     priceRappen: 0,
-    retentionDays: 30,
   });
   const vkuW2 = await findSlots({ lessonType: vku, fromDay: tagW2, days: 1, staffId: personC.id });
   check("2. Kurstag belegt: Kurs wird nicht angeboten", vkuW2.length, 0);
@@ -1193,7 +1185,7 @@ async function main() {
   check("alter VKU über zwei Abende wird nicht mehr angeboten", (await amTag(addDays(naechsterMaerz, 1))).length, 0);
   await db.delete(availabilityExceptions).where(eq(availabilityExceptions.id, alteForm));
 
-  const kundeY = { customerName: `${MARK} Y1`, customerEmail: "", customerPhone: "079 000 00 00", priceRappen: 0, retentionDays: 30 };
+  const kundeY = { customerName: `${MARK} Y1`, customerEmail: "", customerPhone: "079 000 00 00", priceRappen: 0 };
   const gebuchtY = await createBooking({ lessonType: vkuNeu, staffId: personC.id, startsAt: vkuY.startsAt, parts: vkuY.parts, mustBeOffered: true, ...kundeY });
   const refY = "reference" in gebuchtY ? gebuchtY.reference : "";
   const lesen = async () => (await db.select().from(bookings).where(eq(bookings.reference, refY)))[0];

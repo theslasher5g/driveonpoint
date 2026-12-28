@@ -318,8 +318,8 @@ export const availabilityExceptions = pgTable(
 /**
  * Ausbildungskarten: eine je Fahrschülerin und Fahrschüler, vorgeschrieben in
  * Art. 15 der Fahrlehrerverordnung (erteilte Stunden, Ausbildungsstand,
- * Prüfungen) und nach Art. 16 zwei Jahre aufzubewahren — länger als die
- * übrigen Angaben zur Kundschaft. Gelöscht wird in lib/retention.ts.
+ * Prüfungen) und nach Art. 16 zwei Jahre ab der letzten Lektion
+ * aufzubewahren. Gelöscht wird in lib/retention.ts.
  */
 export const students = pgTable(
   "students",
@@ -465,7 +465,7 @@ export const bookings = pgTable(
 /**
  * Adressen, die schon einmal um eine Bewertung gebeten wurden — nur als
  * Prüfsumme mit Server-Geheimnis. Der Aufräumlauf leert die Adresse in der
- * Buchung nach 30 Tagen; ohne diesen Merker bekäme dieselbe Person danach
+ * Buchung nach Ablauf der Frist; ohne diesen Merker bekäme dieselbe Person danach
  * eine zweite Anfrage, obwohl genau eine versprochen ist.
  */
 export const reviewRequests = pgTable("review_requests", {

@@ -26,7 +26,7 @@ export default function DatenschutzPage() {
     <>
       <PageHeader
         title="Datenschutz"
-        lead="Kurz gesagt: Wir speichern nur, was für einen Termin nötig ist, geben nichts an Dritte weiter und löschen deine Angaben nach 30 Tagen automatisch. Einzige Ausnahme ist die Ausbildungskarte, die wir bei Fahrstunden führen und zwei Jahre aufbewahren müssen."
+        lead="Kurz gesagt: Wir speichern nur, was für deine Termine und deine Ausbildung nötig ist, geben nichts an Dritte weiter und löschen deine Angaben zwei Jahre nach dem letzten Termin automatisch."
       />
 
       <Section>
@@ -89,9 +89,13 @@ export default function DatenschutzPage() {
           <div>
             <h2 className="text-lg mb-2">Wie lange wir sie aufbewahren</h2>
             <p className="text-slate">
-              Name, Mailadresse, Telefonnummer und Bemerkung werden 30 Tage nach dem Termin
-              automatisch aus der Datenbank gelöscht. Eine Online-Buchung, die du nicht innert
-              einer Stunde über den Link in unserer Mail bestätigst, löschen wir vollständig. Der Termin selbst bleibt danach ohne
+              Name, Mailadresse, Telefonnummer und Bemerkung werden zwei Jahre nach dem Termin
+              automatisch aus der Datenbank gelöscht. So lange müssen wir auch die Ausbildungskarte
+              zu deinen Fahrstunden aufbewahren. Für alle anderen Termine gilt dieselbe Frist, damit
+              wir Fragen zu einem Kursbesuch oder zu einer Rechnung auch später beantworten können.
+              Hast du gebucht, als hier noch 30 Tage standen, gilt für diese Buchung weiterhin die
+              kürzere Frist. Eine Online-Buchung, die du nicht innert einer Stunde über den Link in
+              unserer Mail bestätigst, löschen wir vollständig. Der Termin selbst bleibt danach ohne
               Personenbezug erhalten, damit Auslastung und Umsatz nachvollziehbar bleiben. Davon
               ausgenommen sind Belege, die wir nach Artikel 958f des Obligationenrechts zehn Jahre
               aufbewahren müssen; diese liegen in der Buchhaltung, nicht in dieser Website.
@@ -131,7 +135,7 @@ export default function DatenschutzPage() {
               Termin Vorname und Telefonnummer der Kundschaft, damit die Fahrlehrperson unterwegs
               erreichbar bleibt — nicht den vollen Namen und keine Mailadresse. Diese Angaben
               werden dadurch an den vom jeweiligen Mitarbeitenden gewählten Kalenderdienst
-              übermittelt und unterliegen dort dessen eigener Löschfrist, nicht der 30-Tage-Frist
+              übermittelt und unterliegen dort dessen eigener Löschfrist, nicht der Frist
               dieser Website.
             </p>
           </div>

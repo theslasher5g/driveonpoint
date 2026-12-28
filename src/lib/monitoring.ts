@@ -34,7 +34,7 @@ const STALE_AFTER: Record<"stuendlich" | "aufraeumen", number> = {
 
 const CRON_LABEL = {
   stuendlich: "Der stündliche Lauf (Erinnerungen, verfallene Anfragen, Wartelisten)",
-  aufraeumen: "Der tägliche Aufräumlauf (Löschen von Kundendaten nach 30 Tagen)",
+  aufraeumen: "Der tägliche Aufräumlauf (Löschen von Kundendaten nach Ablauf der Frist)",
 };
 
 /** Eine Warnung vor demselben Problem höchstens so oft wiederholen, solange es besteht. */

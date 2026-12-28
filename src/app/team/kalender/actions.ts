@@ -16,7 +16,6 @@ import { notifyWaitlist, removeFromWaitlist } from "@/lib/waitlist";
 import { db } from "@/lib/db";
 import { courseStaffIds, notifyStaff } from "@/lib/staff-notify";
 import { bookings, lessonTypes } from "@/lib/db/schema";
-import { env } from "@/lib/env";
 import { isCalendarDay, isClockTime, zurichDay, zurichTime, zurichToInstant } from "@/lib/time";
 
 /**
@@ -198,7 +197,6 @@ export async function rescheduleBookingAction(
     staffId: entry.staffId,
     startsAt: slot.startsAt,
     parts: slot.parts,
-    retentionDays: env.retentionDays,
     movedBy: "fahrschule",
     expectedStartsAt: entry.startsAt,
     mustBeOffered: true,

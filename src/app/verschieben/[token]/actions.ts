@@ -8,7 +8,6 @@ import { sendRescheduleConfirmation, sendRescheduleNotification } from "@/lib/bo
 import { db } from "@/lib/db";
 import { notifyStaff } from "@/lib/staff-notify";
 import { staff } from "@/lib/db/schema";
-import { env } from "@/lib/env";
 import { isDayParam, isTimeParam, isLinkToken } from "@/lib/form-input";
 import { consume } from "@/lib/rate-limit";
 import { clientIp, hashIp } from "@/lib/request";
@@ -52,7 +51,6 @@ export async function selfRescheduleAction(
     staffId,
     startsAt: slot.startsAt,
     parts: slot.parts,
-    retentionDays: env.retentionDays,
     movedBy: "kundschaft",
     expectedStartsAt: booking.startsAt,
   });

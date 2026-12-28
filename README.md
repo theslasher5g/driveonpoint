@@ -53,8 +53,8 @@ wie eine kurzfristige Absage als verrechenbaren Ausfall.
   berechnet, enthält keine Namen der Kundschaft und lässt sich für bis zu zwei
   Jahre auf einmal drucken. Meldet Tage über neun und über elf Stunden Praxis
   (Art. 14). Nicht enthalten: die Gesamtarbeitszeitkontrolle für Angestellte.
-- **Kundensuche** — nach Name, Telefonnummer oder Referenz. Findet nur, was
-  noch nicht nach `RETENTION_DAYS` gelöscht ist. Fahrlehrer sehen dort nur
+- **Kundensuche** — nach Name, Telefonnummer oder Referenz. Findet, was
+  noch nicht gelöscht ist (zwei Jahre). Fahrlehrer sehen dort nur
   ihre eigenen Termine.
 - **Zahlungen** — alle erbrachten Termine und verrechenbaren Ausfälle, die
   noch nicht bezahlt sind. Ein Tipp auf die Zahlungsart hakt ab. Beträge
@@ -636,13 +636,16 @@ Kartendienst, Statistik, Google-Kalender-Anbindung —, muss die
 Datenschutzerklärung mitwachsen.
 
 **Aufbewahrung.** Name, Mailadresse, Telefonnummer und Bemerkung werden
-`RETENTION_DAYS` Tage nach dem Termin automatisch geleert. Der Termin selbst
+zwei Jahre nach dem Termin automatisch geleert (`src/lib/retention-period.ts`).
+Die Frist steht fest im Code, weil sie auch in Datenschutzerklärung, AGB und
+Buchungsformular steht; ein altes `RETENTION_DAYS` in der `.env` hat keine
+Wirkung mehr. Buchungen aus der Zeit der 30-Tage-Frist behalten diese. Der Termin selbst
 bleibt ohne Personenbezug bestehen, damit Auslastung und Umsatz
 nachvollziehbar bleiben. Ausbildungskarten bleiben zwei Jahre ab der letzten
 Lektion oder Prüfung (Art. 16 Fahrlehrerverordnung, `CARD_RETENTION_MONTHS` in
 `src/lib/students.ts`) und werden dann ebenfalls automatisch gelöscht. Wer
-keine Karte hat, dessen Lektionen lassen sich nach `RETENTION_DAYS` niemandem
-mehr zuordnen. Buchhaltungsbelege unterliegen einer zehnjährigen
+keine Karte hat, dessen Lektionen lassen sich nach dem Leeren niemandem mehr
+zuordnen. Bemerkungen zu Abwesenheiten im Team verschwinden nach 30 Tagen. Buchhaltungsbelege unterliegen einer zehnjährigen
 Aufbewahrungspflicht und gehören nicht in diese Anwendung.
 
 ---

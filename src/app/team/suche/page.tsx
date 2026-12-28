@@ -2,7 +2,6 @@ import type { Metadata } from "next";
 import { requirePermission } from "@/lib/auth/guard";
 import { can } from "@/lib/auth/permissions";
 import { SEARCH_LIMIT } from "@/lib/customer-search";
-import { env } from "@/lib/env";
 import { SearchForm } from "./search-form";
 
 export const dynamic = "force-dynamic";
@@ -19,9 +18,9 @@ export default async function SuchePage() {
           {can(user.role, "verfuegbarkeit.alle")
             ? "Durchsucht alle Termine und Wartelisten"
             : "Durchsucht deine Termine"}
-          , bis {env.retentionDays} Tage zurück. Danach sind die Angaben gelöscht.
+          , bis zwei Jahre zurück. Danach sind die Angaben gelöscht.
         </p>
-        <SearchForm limit={SEARCH_LIMIT} retentionDays={env.retentionDays} />
+        <SearchForm limit={SEARCH_LIMIT} />
       </div>
     </section>
   );

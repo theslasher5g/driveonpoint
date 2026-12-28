@@ -395,7 +395,6 @@ async function main() {
           customerEmail: customer.email,
           customerPhone: customer.telefon,
           priceRappen: 100,
-          retentionDays: 30,
         });
       }),
     );
@@ -415,7 +414,6 @@ async function main() {
           customerEmail: customer.email,
           customerPhone: customer.telefon,
           priceRappen: 100,
-          retentionDays: 30,
         }),
       ),
     );
@@ -572,8 +570,10 @@ async function main() {
 
   // 3e — Mehrere Fahrstunden auf einmal, eine davon überschneidet sich.
   {
-    const day = addDays(today, 6);
-    const all = await findSlots({ lessonType: fahrstunde, fromDay: day, days: 1 });
+    // Der nächste Tag mit freien Zeiten: genau in sechs Tagen kann Sonntag sein.
+    const open = await findSlots({ lessonType: fahrstunde, fromDay: addDays(today, 6), days: 7 });
+    const day = open[0].day;
+    const all = open.filter((slot) => slot.day === day);
     const customer = newCustomer();
     g.__simIp = customer.ip;
     const times = all.map((s) => s.time);
@@ -587,7 +587,7 @@ async function main() {
     const three = all.filter((s, i, arr) => i === 0 || minutesSinceMidnight(s.time) - minutesSinceMidnight(arr[0].time) >= 60 * i).slice(0, 3);
     const res = await run(() => buchen.createMultiBookingAction({}, form({ angebot: "fahrstunde", termin: three.map((s) => `${day}T${s.time}`), name: customer.name, email: customer.email, telefon: customer.telefon, agb: "ja", captcha: "x" })));
     const rows = await pendingFor(customer.email);
-    check("Mehrfachbuchung: drei Fahrstunden reserviert, ein Bestätigungslink", rows.length === three.length && new Set(rows.map((r) => r.confirmToken)).size === 1, { res, n: rows.length });
+    check("Mehrfachbuchung: drei Fahrstunden reserviert, ein Bestätigungslink", three.length === 3 && rows.length === three.length && new Set(rows.map((r) => r.confirmToken)).size === 1, { res, n: rows.length });
     const staffUsed = new Set(rows.map((r) => r.staffId));
     console.log(`  ..    Mehrfachbuchung verteilt auf ${staffUsed.size} Person(en)`);
     // Kurs über Mehrfachformular: abgewiesen.
@@ -776,7 +776,6 @@ async function main() {
       customerEmail: "",
       customerPhone: "079 000 00 00",
       priceRappen: 0,
-      retentionDays: 30,
     });
     check("Fahrstunde 15:10 am Dienstag angelegt", !("error" in before), before);
     const res1 = await tryMove(tue, "16:00");
@@ -885,7 +884,6 @@ async function main() {
         customerEmail: person.email,
         customerPhone: person.telefon,
         priceRappen: 100,
-        retentionDays: 30,
         ...extra,
       });
     };
@@ -955,7 +953,7 @@ async function main() {
       const person = newCustomer();
       const [moved, lesson] = await Promise.all([
         moveCourseSession({ lessonTypeId: vku.id, startsAt, newDay, newTime: "18:00", message: null }),
-        createBooking({ lessonType: fahrstunde, staffId: D.id, startsAt: zurichToInstant(newDay, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 }),
+        createBooking({ lessonType: fahrstunde, staffId: D.id, startsAt: zurichToInstant(newDay, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1 }),
       ]);
       // Die Fahrstunde gewinnt oder der Umzug; steht beides, lag sie zuerst
       // da und der Umzug hätte sie sehen müssen — ausser das Team trug sie
@@ -973,11 +971,11 @@ async function main() {
     {
       const day = week(7);
       const person = newCustomer();
-      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "09:00"), customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "09:00"), customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1 });
       const [row] = await pendingFor(person.email);
       check("neues Kürzel hat sechs Zeichen", "reference" in made && /^DOP-[A-Z2-9]{6}$/.test(made.reference), made);
       const move = (time: string, expected: Date) =>
-        moveBooking({ bookingId: row.id, lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, time), retentionDays: 30, movedBy: "fahrschule", expectedStartsAt: expected });
+        moveBooking({ bookingId: row.id, lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, time), movedBy: "fahrschule", expectedStartsAt: expected });
       check("Verschieben klappt mit richtiger Ausgangszeit", "ok" in (await move("11:00", row.startsAt)));
       check("zweites Verschieben von der alten Zeit aus wird abgewiesen", "error" in (await move("14:00", row.startsAt)));
       await db.update(bookings).set({ status: "abgesagt", cancelledAt: new Date() }).where(eq(bookings.id, row.id));
@@ -1006,7 +1004,7 @@ async function main() {
       );
       async function enrolLesson(time: string) {
         const person = newCustomer();
-        return createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(addDays(week(7), 1), time), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+        return createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(addDays(week(7), 1), time), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1 });
       }
     }
 
@@ -1090,7 +1088,7 @@ async function main() {
     {
       const day = week(11);
       const person = newCustomer();
-      await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: zurichToInstant(day, "18:30"), customerName: person.name, customerEmail: "", customerPhone: person.telefon, priceRappen: 1 });
       const add = async (tag: string, extra: Record<string, string> = {}) =>
         (await run(() => verfuegbarkeit.addOfferingDateAction({}, form({ person: E.id, lessonTypeId: vku.id, tag, von: "18:00", bis: "21:00", ...extra })))).result as Awaited<ReturnType<typeof verfuegbarkeit.addOfferingDateAction>>;
       const over = await add(day);
@@ -1127,7 +1125,7 @@ async function main() {
     {
       const person = newCustomer();
       const past = zurichToInstant(addDays(today, -3), "10:00");
-      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: past, customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1, retentionDays: 30 });
+      const made = await createBooking({ lessonType: fahrstunde, staffId: E.id, startsAt: past, customerName: person.name, customerEmail: person.email, customerPhone: person.telefon, priceRappen: 1 });
       const [row] = await pendingFor(person.email);
       check("vergangener Termin angelegt", !("error" in made));
       await run(() => kalender.toggleNoShowAction(form({ id: row.id })));

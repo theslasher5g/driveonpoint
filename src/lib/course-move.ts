@@ -1,6 +1,6 @@
 import "server-only";
 import { and, eq, gte, inArray, isNull, lte, notInArray, or } from "drizzle-orm";
-import { bookingTimes, occupiesTime } from "./booking";
+import { bookingTimes, occupiesTime, purgeAfterMove } from "./booking";
 import { sendRescheduleConfirmation, sendWaitlistMoved } from "./booking-mail";
 import { courseSession, lockCourseStaff } from "./course-cancel";
 import { courseWindows, sessionSources } from "./course-dates";
@@ -10,7 +10,6 @@ import {
   bookingParts,
   COURSE_MAX_OFFSET,
   courseFormatError,
-  lastEnd,
   partsOf,
   partsOverlap,
   sessionColumns,
@@ -20,7 +19,6 @@ import {
 } from "./course-parts";
 import { db } from "./db";
 import { availabilityExceptions, bookings, lessonTypes, staff, waitlistEntries, type LessonType } from "./db/schema";
-import { env } from "./env";
 import type { Executor, Tx } from "./staff-lock";
 import { addDays, formatDayShort, minutesSinceMidnight, zurichDay, zurichTime, zurichToInstant } from "./time";
 
@@ -276,10 +274,7 @@ async function moveInLock(
       .update(bookings)
       .set({
         ...bookingColumns(group.parts),
-        purgeAfter: new Date(
-          Math.max(lastEnd(group.parts).getTime(), Date.now()) +
-            env.retentionDays * 24 * 60 * 60 * 1000,
-        ),
+        purgeAfter: purgeAfterMove(group.parts),
         reminderSentAt: null,
         followupRemindedDay: null,
         movedBy: "fahrschule",

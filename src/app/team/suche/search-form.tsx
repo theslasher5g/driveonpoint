@@ -5,7 +5,7 @@ import { useActionState } from "react";
 import { telHref } from "@/lib/phone";
 import { searchAction, type SearchResult, type SearchState } from "./actions";
 
-export function SearchForm({ limit, retentionDays }: { limit: number; retentionDays: number }) {
+export function SearchForm({ limit }: { limit: number }) {
   const [state, action, pending] = useActionState<SearchState, FormData>(searchAction, {});
   const upcoming = state.upcoming ?? [];
   const past = state.past ?? [];
@@ -43,8 +43,8 @@ export function SearchForm({ limit, retentionDays }: { limit: number; retentionD
         {state.error && <p className="notice notice-error">{state.error}</p>}
         {nothing && (
           <p className="text-slate max-w-[60ch]">
-            Nichts gefunden zu «{state.query}». Angaben werden {retentionDays} Tage nach dem Termin gelöscht, ältere
-            Termine lassen sich deshalb nicht mehr finden.
+            Nichts gefunden zu «{state.query}». Angaben werden zwei Jahre nach dem Termin gelöscht, bei
+            Buchungen von 2026 schon nach 30 Tagen.
           </p>
         )}
         <Results title="Kommende Termine" results={upcoming} limit={limit} />

@@ -17,7 +17,6 @@ import { sendConfirmationRequest, type CourseParts } from "@/lib/booking-mail";
 import { redeemSolution } from "@/lib/captcha";
 import { db } from "@/lib/db";
 import { bookings } from "@/lib/db/schema";
-import { env } from "@/lib/env";
 import { admitAttempt, claimMailTo, claimQuota, reportLimited } from "@/lib/form-guard";
 import {
   BAD_CHARACTERS,
@@ -247,7 +246,6 @@ async function bookSingle(
       customerNote: input.bemerkung || undefined,
       priceRappen: priced.finalRappen,
       promotionLabel: priced.promotion?.label ?? null,
-      retentionDays: env.retentionDays,
       confirmation,
       reviewConsent: formData.get("bewertung") === "ja",
     });
@@ -490,7 +488,6 @@ async function bookSeveral(
       customerNote: input.bemerkung || undefined,
       priceRappen: priced.finalRappen,
       promotionLabel: priced.promotion?.label ?? null,
-      retentionDays: env.retentionDays,
       confirmation,
       reviewConsent: formData.get("bewertung") === "ja",
     });
